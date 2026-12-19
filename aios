@@ -10,9 +10,9 @@ v1.3 — command history + tab-completion, persistent chat, live system widgets
        for when the WiFi dies.
 """
 import json, os, sys, subprocess, urllib.request, urllib.error, urllib.parse
-import signal, shutil, time, re, threading, textwrap, html.parser, glob, ast, operator
+import signal, shutil, time, re, threading, textwrap, html.parser, glob, ast, operator, math, socket
 
-VERSION = "1.3"
+VERSION = "1.4"
 REPO_RAW = "https://raw.githubusercontent.com/Githubuster1/aios/main/aios"
 
 def home_dir():
@@ -89,9 +89,6 @@ ANSI_RE = re.compile(r"\033\[[0-9;?]*[A-Za-z]")
 def vlen(s):
     return len(ANSI_RE.sub("", s))
 
-# =========================================================================================
-#  config / paths
-# =========================================================================================
 OUT_LOCK = threading.Lock()
 BUSY = threading.Event()
 STOP = threading.Event()
@@ -149,9 +146,6 @@ def set_setting(k, v):
         s = {}
     s[k] = v; save_json("settings.json", s)
 
-# =========================================================================================
-#  live system metrics (for widgets + offline indicator)
-# =========================================================================================
 SYS = {}
 _prev_cpu = None
 _prev_net = None
@@ -231,6 +225,7 @@ WIDGET_WORDS = {
     "temp": "temp", "temperature": "temp", "heat": "temp",
     "disk": "disk", "storage": "disk", "net": "net", "network": "net", "bandwidth": "net",
     "wifi": "wifi", "wi-fi": "wifi", "signal": "wifi", "online": "online", "connection": "online",
+    "gps": "gps", "location": "gps", "position": "gps", "coords": "gps", "coordinates": "gps",
 }
 
 def widget_value(w):
@@ -244,11 +239,12 @@ def widget_value(w):
         q = SYS.get("wifi"); return "wifi off" if q is None else f"wifi {q}%"
     if w == "online":
         o = SYS.get("online"); return "online" if o else ("OFFLINE" if o is False else "net ?")
+    if w == "gps":
+        if "lat" in GPS_FIX:
+            return f"GPS {GPS_FIX['lat']:.3f},{GPS_FIX['lon']:.3f}"
+        return "GPS no fix"
     return w
 
-# =========================================================================================
-#  status bar + decorations
-# =========================================================================================
 def deco_text(d, tick):
     if d.get("widget"):
         return widget_value(d["widget"])
@@ -340,9 +336,6 @@ def restore_screen():
         sys.stdout.write(f"\033[{rows};1H\n")
         sys.stdout.flush()
 
-# =========================================================================================
-#  raw keyboard input: line editor + history + tab-completion + hotkeys
-# =========================================================================================
 RAW_OK = False
 _termios = _tty = None
 _orig_term = None
@@ -426,7 +419,7 @@ KEYS = None
 
 COMMANDS = ["/help", "/exit", "/clear", "/model", "/models", "/ui", "/settings", "/browser",
             "/theme", "/calc", "/note", "/notes", "/timer", "/convert", "/find", "/log",
-            "/offline", "/update", "/version"]
+            "/offline", "/gps", "/update", "/version"]
 
 def complete(buf):
     """Return (newbuf, listing_or_None)."""
@@ -440,7 +433,6 @@ def complete(buf):
             cp = os.path.commonprefix(ms)
             return (cp if len(cp) > len(buf) else buf), ms
         return buf, None
-    # path completion on the last token
     parts = buf.split(" ")
     tok = parts[-1]
     if not tok:
@@ -520,9 +512,6 @@ def read_simple(prompt, startval=""):
             buf += ev[1]; out(ev[1])
     return None
 
-# =========================================================================================
-#  decorations: typed add / remove / move  (glyphs, animations, widgets)
-# =========================================================================================
 GLYPHS = {
     "smiley": ":)", "smiley face": ":)", "smile": ":)", "happy": ":)", "happy face": ":)",
     "sad": ":(", "sad face": ":(", "frown": ":(", "wink": ";)", "tongue": ":P",
@@ -696,9 +685,6 @@ def do_move(thing, pos_text):
     out((f"{C.grn}  moved it.{C.r}" if moved
          else f"{C.gry}  that isn't on screen yet.{C.r}") + "\r\n")
 
-# =========================================================================================
-#  offline survival kit
-# =========================================================================================
 _CALC_OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
              ast.Div: operator.truediv, ast.Pow: operator.pow, ast.Mod: operator.mod,
              ast.FloorDiv: operator.floordiv, ast.USub: operator.neg, ast.UAdd: operator.pos}
@@ -798,9 +784,230 @@ def list_offline_pages():
     except Exception:
         return []
 
-# =========================================================================================
-#  command log
-# =========================================================================================
+GPS_FIX = {}   # {lat, lon, alt, sats, source, when}
+
+def _nmea_to_deg(v, hemi):
+    try:
+        v = float(v)
+    except Exception:
+        return None
+    d = int(v // 100); m = v - d * 100
+    dec = d + m / 60.0
+    return -dec if hemi in ("S", "W") else dec
+
+def _parse_nmea(line):
+    if not line.startswith("$"):
+        return None
+    p = line.split(",")
+    t = p[0][3:] if len(p[0]) >= 6 else ""
+    if t == "GGA" and len(p) > 9 and p[6] not in ("", "0"):
+        lat = _nmea_to_deg(p[2], p[3]); lon = _nmea_to_deg(p[4], p[5])
+        if lat is None or lon is None:
+            return None
+        fx = {"lat": lat, "lon": lon}
+        try: fx["alt"] = float(p[9])
+        except Exception: pass
+        try: fx["sats"] = int(p[7])
+        except Exception: pass
+        return fx
+    if t == "RMC" and len(p) > 6 and p[2] == "A":
+        lat = _nmea_to_deg(p[3], p[4]); lon = _nmea_to_deg(p[5], p[6])
+        if lat is None or lon is None:
+            return None
+        return {"lat": lat, "lon": lon}
+    return None
+
+def _gpsd_fix():
+    try:
+        s = socket.create_connection(("127.0.0.1", 2947), timeout=1)
+        s.sendall(b'?WATCH={"enable":true,"json":true};\n')
+        s.settimeout(2)
+        end = time.time() + 4; data = b""
+        while time.time() < end:
+            try:
+                chunk = s.recv(4096)
+            except socket.timeout:
+                break
+            if not chunk:
+                break
+            data += chunk
+            for line in data.split(b"\n"):
+                try:
+                    j = json.loads(line)
+                except Exception:
+                    continue
+                if j.get("class") == "TPV" and j.get("lat") is not None:
+                    s.close()
+                    return {"lat": j["lat"], "lon": j["lon"], "alt": j.get("alt"),
+                            "sats": None, "source": "gpsd"}
+            data = data[data.rfind(b"\n") + 1:]
+        s.close()
+    except Exception:
+        pass
+    return None
+
+def _serial_fix():
+    import select
+    for dev in sorted(glob.glob("/dev/ttyACM*") + glob.glob("/dev/ttyUSB*")) + ["/dev/ttyAMA0"]:
+        if not os.path.exists(dev):
+            continue
+        try:
+            fd = os.open(dev, os.O_RDONLY | os.O_NONBLOCK)
+        except Exception:
+            continue
+        try:
+            buf = b""; end = time.time() + 3
+            while time.time() < end:
+                r, _2, _3 = select.select([fd], [], [], 0.5)
+                if not r:
+                    continue
+                try:
+                    chunk = os.read(fd, 4096)
+                except Exception:
+                    break
+                if not chunk:
+                    continue
+                buf += chunk
+                while b"\n" in buf:
+                    raw, buf = buf.split(b"\n", 1)
+                    fx = _parse_nmea(raw.decode("ascii", "ignore").strip())
+                    if fx:
+                        fx["source"] = dev
+                        return fx
+        finally:
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+    return None
+
+def gps_has_device():
+    return bool(glob.glob("/dev/ttyACM*") + glob.glob("/dev/ttyUSB*")) or os.path.exists("/dev/ttyAMA0")
+
+def gps_read_once():
+    fx = _gpsd_fix() or _serial_fix()
+    if fx:
+        fx["when"] = time.time()
+        GPS_FIX.clear(); GPS_FIX.update(fx)
+    return fx
+
+def gps_poll():
+    """Background: keep GPS_FIX fresh if a receiver/gpsd is present."""
+    while not STOP.is_set():
+        try:
+            if gps_has_device() or _gpsd_running():
+                gps_read_once()
+        except Exception:
+            pass
+        STOP.wait(6.0)
+
+def _gpsd_running():
+    try:
+        s = socket.create_connection(("127.0.0.1", 2947), timeout=0.3)
+        s.close(); return True
+    except Exception:
+        return False
+
+def load_waypoints():
+    w = load_json("waypoints.json", {})
+    return w if isinstance(w, dict) else {}
+
+def save_waypoint(name, lat, lon):
+    w = load_waypoints(); w[name] = [lat, lon]; save_json("waypoints.json", w)
+
+def haversine(a, b):
+    R = 6371000.0
+    la1, lo1 = math.radians(a[0]), math.radians(a[1])
+    la2, lo2 = math.radians(b[0]), math.radians(b[1])
+    h = math.sin((la2 - la1) / 2) ** 2 + math.cos(la1) * math.cos(la2) * math.sin((lo2 - lo1) / 2) ** 2
+    return 2 * R * math.asin(math.sqrt(h))
+
+def bearing(a, b):
+    la1, lo1 = math.radians(a[0]), math.radians(a[1])
+    la2, lo2 = math.radians(b[0]), math.radians(b[1])
+    dlo = lo2 - lo1
+    x = math.sin(dlo) * math.cos(la2)
+    y = math.cos(la1) * math.sin(la2) - math.sin(la1) * math.cos(la2) * math.cos(dlo)
+    return (math.degrees(math.atan2(x, y)) + 360) % 360
+
+def compass(deg):
+    dirs = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
+    return dirs[int((deg + 22.5) % 360 // 45)]
+
+def fmt_dist(m):
+    return f"{m/1000:.2f} km" if m >= 1000 else f"{m:.0f} m"
+
+def current_latlon():
+    if "lat" in GPS_FIX:
+        return (GPS_FIX["lat"], GPS_FIX["lon"])
+    return None
+
+def gps_command(arg):
+    sub, _, rest = arg.partition(" ")
+    sub = sub.lower().strip(); rest = rest.strip()
+    if sub == "set":
+        m = re.match(r"\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)", rest)
+        if not m:
+            out(f"{C.gry}  usage: /gps set 44.43,26.10{C.r}\r\n"); return
+        GPS_FIX.clear(); GPS_FIX.update({"lat": float(m.group(1)), "lon": float(m.group(2)),
+                                         "source": "manual", "when": time.time()})
+        save_json("lastfix.json", dict(GPS_FIX))
+        out(f"{C.grn}  location set to {GPS_FIX['lat']:.5f}, {GPS_FIX['lon']:.5f}.{C.r}\r\n"); return
+    if sub == "save":
+        if not rest:
+            out(f"{C.gry}  usage: /gps save home{C.r}\r\n"); return
+        ll = current_latlon()
+        if not ll:
+            out(f"{C.gry}  no position yet. Get a fix (/gps) or set one (/gps set lat,lon).{C.r}\r\n"); return
+        save_waypoint(rest, ll[0], ll[1])
+        out(f"{C.grn}  saved waypoint '{rest}' at {ll[0]:.5f}, {ll[1]:.5f}.{C.r}\r\n"); return
+    if sub == "list":
+        w = load_waypoints()
+        if not w:
+            out(f"{C.gry}  no waypoints. Save one with /gps save <name>.{C.r}\r\n"); return
+        out(f"{C.b}  waypoints:{C.r}\r\n")
+        for n, (la, lo) in w.items():
+            line = f"    {n}  {C.gry}{la:.5f}, {lo:.5f}{C.r}"
+            ll = current_latlon()
+            if ll:
+                d = haversine(ll, (la, lo)); br = bearing(ll, (la, lo))
+                line += f"   {C.cyn}{fmt_dist(d)} {compass(br)} ({br:.0f}°){C.r}"
+            out(line + "\r\n")
+        return
+    if sub in ("to", "nav", "goto") or (sub and sub in load_waypoints()):
+        name = rest if sub in ("to", "nav", "goto") else sub
+        w = load_waypoints()
+        if name not in w:
+            out(f"{C.gry}  no waypoint '{name}'. /gps list to see them.{C.r}\r\n"); return
+        ll = current_latlon()
+        if not ll:
+            out(f"{C.gry}  no position yet. /gps set lat,lon or get a fix first.{C.r}\r\n"); return
+        la, lo = w[name]; d = haversine(ll, (la, lo)); br = bearing(ll, (la, lo))
+        out(f"{C.grn}  {name}: {fmt_dist(d)} away, head {compass(br)} ({br:.0f}°).{C.r}\r\n"); return
+    if sub == "clear":
+        GPS_FIX.clear()
+        try: os.remove(_p("lastfix.json"))
+        except Exception: pass
+        out(f"{C.gry}  cleared the manual/last fix.{C.r}\r\n"); return
+    out(f"{C.gry}  reading GPS…{C.r}\r\n")
+    fx = gps_read_once()
+    if not fx:
+        fx = GPS_FIX if "lat" in GPS_FIX else None
+    if fx:
+        extra = []
+        if fx.get("alt") is not None: extra.append(f"alt {fx['alt']:.0f}m")
+        if fx.get("sats") is not None: extra.append(f"{fx['sats']} sats")
+        src = fx.get("source", "?")
+        out(f"{C.grn}  {fx['lat']:.5f}, {fx['lon']:.5f}{C.r}  {C.gry}{' · '.join(extra)}"
+            f"{' · ' if extra else ''}via {src}{C.r}\r\n")
+        out(f"  {C.gry}save it: /gps save <name>   ·   distance to one: /gps to <name>{C.r}\r\n")
+    elif gps_has_device() or _gpsd_running():
+        out(f"{C.yel}  GPS receiver found but no fix yet — needs a clear view of the sky.{C.r}\r\n")
+    else:
+        out(f"{C.yel}  No GPS receiver detected.{C.r} {C.gry}GPS needs hardware (a USB GPS dongle or a\r\n"
+            f"  built-in WWAN GPS via gpsd). You can still set a location manually:  /gps set 44.43,26.10\r\n"
+            f"  then use waypoints + /gps to <name> for offline distance & bearing.{C.r}\r\n")
+
 def log_cmd(kind, cmd):
     try:
         with open(_p("commands.log"), "a") as f:
@@ -814,9 +1021,6 @@ def read_log(n=25):
     except Exception:
         return ""
 
-# =========================================================================================
-#  Settings panel (Ctrl+-)
-# =========================================================================================
 def _alt_enter():
     BUSY.set(); out("\033[?1049h\033[2J\033[H")
 
@@ -948,9 +1152,6 @@ def open_settings():
     finally:
         _alt_leave()
 
-# =========================================================================================
-#  text web browser (F5)  — with save-for-offline
-# =========================================================================================
 class _Reader(html.parser.HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
@@ -1105,9 +1306,6 @@ def open_browser():
     finally:
         _alt_leave()
 
-# =========================================================================================
-#  self-update
-# =========================================================================================
 def do_update():
     out(f"{C.gry}  checking {REPO_RAW} …{C.r}\r\n")
     try:
@@ -1131,9 +1329,6 @@ def do_update():
     except Exception as e:
         out(f"{C.red}  couldn't write update: {e}{C.r}\r\n")
 
-# =========================================================================================
-#  model plumbing
-# =========================================================================================
 def http_json(path, payload=None, timeout=5):
     url = OLLAMA + path
     data = json.dumps(payload).encode() if payload is not None else None
@@ -1229,6 +1424,7 @@ HELP = (f"{C.b}  Commands{C.r}\r\n"
         f"    {C.b}  offline kit (works with no WiFi){C.r}\r\n"
         f"    {C.cyn}/calc{C.r} 2*21     {C.cyn}/convert{C.r} 10 km to miles   {C.cyn}/timer{C.r} 5m\r\n"
         f"    {C.cyn}/note{C.r} text     {C.cyn}/notes{C.r}   {C.cyn}/find{C.r} report.pdf   {C.cyn}/offline{C.r} (saved pages)\r\n"
+        f"    {C.cyn}/gps{C.r}           satellite position + waypoints (works with no internet)\r\n"
         f"    {C.b}  system{C.r}\r\n"
         f"    {C.cyn}/theme{C.r} matrix  {C.cyn}/log{C.r}   {C.cyn}/update{C.r}   {C.cyn}/model{C.r} /models /clear /help /exit\r\n")
 
@@ -1305,14 +1501,18 @@ def handle_local(line):
         do_update(); return True
     if low in ("/version", "/about"):
         out(f"{C.gry}  {NAME} v{VERSION}{C.r}\r\n"); return True
+    if cmd == "/gps":
+        gps_command(arg); return True
     return False
 
-# =========================================================================================
 def main():
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     os.environ.setdefault("TERM", "linux")
     print("\033[2J\033[H", end="")
     load_decos(); load_settings(); load_history()
+    _lf = load_json("lastfix.json", None)
+    if isinstance(_lf, dict) and "lat" in _lf:
+        GPS_FIX.update(_lf)
 
     models = list_models()
     if models is None and shutil.which("ollama"):
@@ -1336,6 +1536,7 @@ def main():
     if ENABLE_BAR:
         threading.Thread(target=status_loop, daemon=True).start()
         sample_sys(); repaint()
+    threading.Thread(target=gps_poll, daemon=True).start()
 
     def on_hotkey(name):
         if name == "settings":
@@ -1344,7 +1545,6 @@ def main():
             open_browser()
 
     history = [{"role": "system", "content": SYSTEM.format(name=NAME)}]
-    # restore previous conversation if present
     saved = load_json("chat.json", None)
     if isinstance(saved, list) and saved:
         history = [history[0]] + [m for m in saved if isinstance(m, dict) and m.get("role") != "system"][-30:]
