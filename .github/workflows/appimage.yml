@@ -1,0 +1,26 @@
+name: build-appimage
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfuse2 || true
+          python3 -m pip install --quiet cairocffi || true
+      - name: Build AppImage
+        run: bash build-appimage.sh
+      - name: Publish to 'latest' release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: AIOS (latest build)
+          body: Auto-built AppImage. Download AIOS-x86_64.AppImage, make it executable, run it to install AIOS.
+          files: AIOS-x86_64.AppImage

@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
 """
-AIOS — the AI is the operating system.
-No GUI. You boot to one prompt and talk to an offline model that runs the machine for you.
-Pure Python standard library. Talks to a local model server (Ollama) over HTTP.
+AIOS — the AI that runs your computer.
+No GUI. Boot to one prompt and talk to an offline local model (Ollama) that runs the machine.
+Pure Python standard library.
 
-v1.2 — live status bar (clock + battery), a Settings panel (Ctrl+-) for on-screen
-       decorations incl. frame animations, and a text web browser (F5).
+v1.3 — command history + tab-completion, persistent chat, live system widgets
+       (cpu/ram/temp/disk/net/wifi), colour themes, a command log, self-update,
+       and an offline survival kit (calc, notes, timer, convert, find, offline pages)
+       for when the WiFi dies.
 """
 import json, os, sys, subprocess, urllib.request, urllib.error, urllib.parse
-import signal, shutil, time, re, threading, textwrap, html.parser
+import signal, shutil, time, re, threading, textwrap, html.parser, glob, ast, operator
 
-# ---- HOME fix: a bare boot (systemd on tty1) can start with no $HOME -> ollama panics ----
+VERSION = "1.3"
+REPO_RAW = "https://raw.githubusercontent.com/Githubuster1/aios/main/aios"
+
 def home_dir():
     h = os.environ.get("HOME")
     if h and h != "/":
@@ -35,6 +39,26 @@ class C:
     red = "\033[38;5;203m"; yel = "\033[38;5;221m"; gry = "\033[38;5;245m"
     blu = "\033[38;5;75m"
 
+THEMES = {
+    "default": dict(grn="\033[38;5;82m", cyn="\033[38;5;44m", prp="\033[38;5;141m",
+                    red="\033[38;5;203m", yel="\033[38;5;221m", gry="\033[38;5;245m", blu="\033[38;5;75m"),
+    "matrix":  dict(grn="\033[38;5;46m", cyn="\033[38;5;48m", prp="\033[38;5;40m",
+                    red="\033[38;5;196m", yel="\033[38;5;118m", gry="\033[38;5;28m", blu="\033[38;5;35m"),
+    "amber":   dict(grn="\033[38;5;214m", cyn="\033[38;5;214m", prp="\033[38;5;208m",
+                    red="\033[38;5;196m", yel="\033[38;5;220m", gry="\033[38;5;130m", blu="\033[38;5;172m"),
+    "ocean":   dict(grn="\033[38;5;44m", cyn="\033[38;5;39m", prp="\033[38;5;111m",
+                    red="\033[38;5;203m", yel="\033[38;5;117m", gry="\033[38;5;66m", blu="\033[38;5;33m"),
+    "mono":    dict(grn="\033[38;5;252m", cyn="\033[38;5;250m", prp="\033[38;5;247m",
+                    red="\033[38;5;245m", yel="\033[38;5;253m", gry="\033[38;5;240m", blu="\033[38;5;248m"),
+}
+def apply_theme(name):
+    t = THEMES.get((name or "").lower())
+    if not t:
+        return False
+    for k, v in t.items():
+        setattr(C, k, v)
+    return True
+
 BANNER = r"""
      █████╗ ██╗ ██████╗ ███████╗
     ██╔══██╗██║██╔═══██╗██╔════╝
@@ -50,15 +74,15 @@ DANGER = re.compile(r"\b(rm\s+-[rf]|rmdir|mkfs|dd\s+if=|>\s*/dev/|shutdown|reboo
 SYSTEM = (
     "You are {name}, the operating system of this computer. There is no graphical interface — "
     "the user talks to you in a terminal and you run the machine for them on Linux.\n"
-    "You can and should DO things, not just describe them. To run a shell command, reply with "
-    "ONLY this and nothing else:\n"
+    "You can and should DO things. To run a shell command, reply with ONLY this and nothing else:\n"
     "<run>command here</run>\n"
-    "You will get the command's output back, then continue. Chain several commands across turns "
-    "as needed. When the task is done, reply in plain words (no <run> tag) with a short result.\n"
-    "Rules: be concise and practical. Prefer one command at a time so you can read its output. "
-    "Never run a destructive command (deleting data, formatting, shutting down, changing users or "
-    "passwords) without first telling the user plainly what it will do. If the user just chats or "
-    "asks a question, answer directly without running anything. You are offline; there is no internet."
+    "You get the command's output back, then continue. One command at a time. When done, reply in "
+    "plain words (no <run>) with a short result.\n"
+    "You CAN manage the machine with ordinary tools: Wi-Fi with nmcli (e.g. `nmcli device wifi list`, "
+    "`nmcli device wifi connect SSID password PASS`), volume with `pactl`/`amixer`, brightness with "
+    "`brightnessctl`, packages with apt. Prefer one command so you can read its output. "
+    "Never run a destructive command (deleting data, formatting, shutting down, changing users/passwords) "
+    "without telling the user plainly first. You are offline-first; don't assume internet."
 )
 
 ANSI_RE = re.compile(r"\033\[[0-9;?]*[A-Za-z]")
@@ -66,7 +90,7 @@ def vlen(s):
     return len(ANSI_RE.sub("", s))
 
 # =========================================================================================
-#  Status bar + decorations (with optional frame animations)
+#  config / paths
 # =========================================================================================
 OUT_LOCK = threading.Lock()
 BUSY = threading.Event()
@@ -74,7 +98,7 @@ STOP = threading.Event()
 ENABLE_BAR = sys.stdout.isatty()
 TOP_ROWS = 2
 TICK = 0
-DECOS = []   # each: {"text":str} or {"frames":[str,...],"speed":int,"name":str}; +"row","side"
+DECOS = []
 
 def out(s):
     with OUT_LOCK:
@@ -88,57 +112,146 @@ def cfg_dir():
         pass
     return d
 
-def ui_file():
-    return os.path.join(cfg_dir(), "ui.json")
+def _p(name):
+    return os.path.join(cfg_dir(), name)
+
+def load_json(name, default):
+    try:
+        with open(_p(name)) as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+def save_json(name, data):
+    try:
+        with open(_p(name), "w") as f:
+            json.dump(data, f)
+    except Exception:
+        pass
 
 def load_decos():
     global DECOS
-    try:
-        with open(ui_file()) as f:
-            d = json.load(f)
-        if isinstance(d, list):
-            DECOS = [x for x in d if isinstance(x, dict) and ("text" in x or "frames" in x)]
-    except Exception:
-        DECOS = []
+    d = load_json("ui.json", [])
+    DECOS = [x for x in d if isinstance(x, dict) and ("text" in x or "frames" in x or "widget" in x)] if isinstance(d, list) else []
 
 def save_decos():
+    save_json("ui.json", DECOS)
+
+def load_settings():
+    s = load_json("settings.json", {})
+    if isinstance(s, dict) and s.get("theme"):
+        apply_theme(s["theme"])
+    return s if isinstance(s, dict) else {}
+
+def set_setting(k, v):
+    s = load_json("settings.json", {})
+    if not isinstance(s, dict):
+        s = {}
+    s[k] = v; save_json("settings.json", s)
+
+# =========================================================================================
+#  live system metrics (for widgets + offline indicator)
+# =========================================================================================
+SYS = {}
+_prev_cpu = None
+_prev_net = None
+
+def sample_sys():
+    global _prev_cpu, _prev_net
     try:
-        with open(ui_file(), "w") as f:
-            json.dump(DECOS, f)
+        parts = list(map(int, open("/proc/stat").readline().split()[1:8]))
+        idle = parts[3] + parts[4]; total = sum(parts)
+        if _prev_cpu:
+            dt = total - _prev_cpu[0]; di = idle - _prev_cpu[1]
+            SYS["cpu"] = max(0, min(100, int(round(100 * (dt - di) / dt)))) if dt > 0 else SYS.get("cpu", 0)
+        _prev_cpu = (total, idle)
     except Exception:
         pass
-
-def battery():
-    base = "/sys/class/power_supply"
     try:
-        for n in sorted(os.listdir(base)):
-            if n.lower().startswith("bat"):
-                p = os.path.join(base, n)
-                try:
-                    cap = int(open(os.path.join(p, "capacity")).read().strip())
-                except Exception:
-                    continue
-                try:
-                    st = open(os.path.join(p, "status")).read().strip()
-                except Exception:
-                    st = ""
-                return cap, st
+        mt = ma = 0
+        for line in open("/proc/meminfo"):
+            if line.startswith("MemTotal"): mt = int(line.split()[1])
+            elif line.startswith("MemAvailable"): ma = int(line.split()[1])
+        if mt: SYS["ram"] = int(round(100 * (mt - ma) / mt))
     except Exception:
         pass
-    return None, None
+    try:
+        zs = sorted(glob.glob("/sys/class/thermal/thermal_zone*/temp"))
+        if zs: SYS["temp"] = int(int(open(zs[0]).read().strip()) / 1000)
+    except Exception:
+        pass
+    try:
+        st = os.statvfs("/")
+        if st.f_blocks: SYS["disk"] = int(round(100 * (st.f_blocks - st.f_bfree) / st.f_blocks))
+    except Exception:
+        pass
+    try:
+        rx = tx = 0
+        for line in open("/proc/net/dev").readlines()[2:]:
+            name, _, data = line.partition(":")
+            if name.strip() == "lo": continue
+            f = data.split(); rx += int(f[0]); tx += int(f[8])
+        now = time.time()
+        if _prev_net:
+            dt = now - _prev_net[2] or 1
+            SYS["net_down"] = max(0, (rx - _prev_net[0]) / dt)
+            SYS["net_up"] = max(0, (tx - _prev_net[1]) / dt)
+        _prev_net = (rx, tx, now)
+    except Exception:
+        pass
+    try:
+        online = False
+        for line in open("/proc/net/route").readlines()[1:]:
+            f = line.split()
+            if len(f) > 1 and f[1] == "00000000":
+                online = True; break
+        SYS["online"] = online
+    except Exception:
+        SYS["online"] = None
+    try:
+        q = None
+        for line in open("/proc/net/wireless").readlines()[2:]:
+            f = line.split()
+            if len(f) > 2:
+                q = float(f[2].rstrip(".")); break
+        SYS["wifi"] = int(round(100 * q / 70)) if q is not None else None
+    except Exception:
+        SYS["wifi"] = None
 
-def battery_seg():
-    cap, st = battery()
-    if cap is None:
-        return ""
-    filled = max(0, min(4, int(round(cap / 25.0))))
-    gauge = "[" + ("█" * filled) + ("░" * (4 - filled)) + "]"
-    charging = bool(st and st.lower().startswith("charg"))
-    bolt = "+" if charging else ""
-    col = C.red if (cap <= 15 and not charging) else (C.grn if cap >= 60 else C.yel)
-    return f"{col}{gauge} {bolt}{cap}%{C.r}"
+def human_rate(bps):
+    bps = float(bps or 0)
+    for u in ("B", "K", "M", "G"):
+        if bps < 1024:
+            return f"{bps:.0f}{u}"
+        bps /= 1024
+    return f"{bps:.0f}T"
 
+WIDGET_WORDS = {
+    "cpu": "cpu", "processor": "cpu", "ram": "ram", "memory": "ram", "mem": "ram",
+    "temp": "temp", "temperature": "temp", "heat": "temp",
+    "disk": "disk", "storage": "disk", "net": "net", "network": "net", "bandwidth": "net",
+    "wifi": "wifi", "wi-fi": "wifi", "signal": "wifi", "online": "online", "connection": "online",
+}
+
+def widget_value(w):
+    if w == "cpu": return f"CPU {SYS.get('cpu', '?')}%"
+    if w == "ram": return f"RAM {SYS.get('ram', '?')}%"
+    if w == "temp":
+        t = SYS.get("temp"); return f"{t}C" if t is not None else "temp ?"
+    if w == "disk": return f"disk {SYS.get('disk', '?')}%"
+    if w == "net": return f"v{human_rate(SYS.get('net_down', 0))} ^{human_rate(SYS.get('net_up', 0))}"
+    if w == "wifi":
+        q = SYS.get("wifi"); return "wifi off" if q is None else f"wifi {q}%"
+    if w == "online":
+        o = SYS.get("online"); return "online" if o else ("OFFLINE" if o is False else "net ?")
+    return w
+
+# =========================================================================================
+#  status bar + decorations
+# =========================================================================================
 def deco_text(d, tick):
+    if d.get("widget"):
+        return widget_value(d["widget"])
     fr = d.get("frames")
     if fr:
         sp = max(1, int(d.get("speed", 1)))
@@ -146,8 +259,8 @@ def deco_text(d, tick):
     return d.get("text", "")
 
 def deco_label(d):
-    if d.get("frames"):
-        return d.get("name") or ("anim " + "/".join(d["frames"])[:16])
+    if d.get("widget"): return d["widget"] + " (live)"
+    if d.get("frames"): return d.get("name") or ("anim " + "/".join(d["frames"])[:16])
     return d.get("text", "")
 
 def _decos(row, side, tick):
@@ -163,9 +276,10 @@ def _pad_lr(left, right, cols):
 
 def build_lines(cols, tick):
     clock = f"{C.b}{C.cyn}{time.strftime('%H:%M')}{C.r}"
-    bat = battery_seg()
+    off = SYS.get("online") is False
+    clock = (f"{C.red}[offline]{C.r} " + clock) if off else clock
     beside = _decos(1, "R", tick)
-    right1 = (beside + "  " if beside else "") + clock + ("  " + bat if bat else "")
+    right1 = (beside + "  " if beside else "") + clock
     left1 = _decos(1, "L", tick) or f"{C.dim}{NAME}{C.r}"
     line1 = _pad_lr(left1, right1, cols)
     left2 = _decos(2, "L", tick)
@@ -195,6 +309,10 @@ def repaint():
 def status_loop():
     global TICK
     while not STOP.is_set():
+        try:
+            sample_sys()
+        except Exception:
+            pass
         if not BUSY.is_set():
             try:
                 paint_status()
@@ -223,12 +341,22 @@ def restore_screen():
         sys.stdout.flush()
 
 # =========================================================================================
-#  Raw keyboard input (line editor + Ctrl+- / F5 hotkeys)
+#  raw keyboard input: line editor + history + tab-completion + hotkeys
 # =========================================================================================
 RAW_OK = False
 _termios = _tty = None
 _orig_term = None
 STDIN = 0
+HIST = []
+
+def load_history():
+    global HIST
+    h = load_json("history.json", [])
+    if isinstance(h, list):
+        HIST = [str(x) for x in h][-500:]
+
+def save_history():
+    save_json("history.json", HIST[-500:])
 
 def enter_raw():
     global RAW_OK, _termios, _tty, _orig_term
@@ -238,7 +366,7 @@ def enter_raw():
         import termios, tty
         _termios, _tty = termios, tty
         _orig_term = termios.tcgetattr(STDIN)
-        tty.setcbreak(STDIN)   # keeps signals, turns off echo+canonical
+        tty.setcbreak(STDIN)
         RAW_OK = True
     except Exception:
         RAW_OK = False
@@ -252,23 +380,24 @@ def leave_raw():
             pass
 
 def _read_escape():
-    """After ESC, gather the rest of a sequence (brief wait). Return a token name."""
     import select
     seq = ""
     for _ in range(8):
-        r, _, _ = select.select([STDIN], [], [], 0.08)
+        r, _2, _3 = select.select([STDIN], [], [], 0.08)
         if not r:
             break
         ch = os.read(STDIN, 1).decode("latin-1", "ignore")
         seq += ch
         if ch and (ch in "~" or ("A" <= ch <= "Z" and len(seq) > 1 and seq[0] in "[O")):
             break
-    if seq in ("[15~", "[[E", "OT"):   # F5 across terminals
-        return "f5"
+    if seq in ("[A", "OA"): return "up"
+    if seq in ("[B", "OB"): return "down"
+    if seq in ("[C", "OC"): return "right"
+    if seq in ("[D", "OD"): return "left"
+    if seq in ("[15~", "[[E", "OT"): return "f5"
     return "esc"
 
 def key_events():
-    """Yield high-level key tokens from stdin forever."""
     while True:
         b = os.read(STDIN, 1)
         if not b:
@@ -278,34 +407,69 @@ def key_events():
             yield ("enter",)
         elif c in (0x7f, 0x08):
             yield ("bs",)
+        elif c == 0x09:
+            yield ("tab",)
         elif c == 0x04:
             yield ("ctrld",)
         elif c == 0x03:
             yield ("ctrlc",)
-        elif c == 0x1f:            # Ctrl+-  (unit separator)
+        elif c == 0x1f:
             yield ("settings",)
         elif c == 0x1b:
             yield (_read_escape(),)
         elif c >= 0x20:
-            # assemble a utf-8 char
-            n = 0
-            if c >= 0xF0: n = 3
-            elif c >= 0xE0: n = 2
-            elif c >= 0xC0: n = 1
+            n = 3 if c >= 0xF0 else 2 if c >= 0xE0 else 1 if c >= 0xC0 else 0
             buf = bytes([c]) + (os.read(STDIN, n) if n else b"")
             yield ("char", buf.decode("utf-8", "ignore"))
-        # ignore other control bytes
 
-KEYS = None  # generator, created after enter_raw
+KEYS = None
+
+COMMANDS = ["/help", "/exit", "/clear", "/model", "/models", "/ui", "/settings", "/browser",
+            "/theme", "/calc", "/note", "/notes", "/timer", "/convert", "/find", "/log",
+            "/offline", "/update", "/version"]
+
+def complete(buf):
+    """Return (newbuf, listing_or_None)."""
+    if not buf:
+        return buf, None
+    if buf.startswith("/") and " " not in buf:
+        ms = [c for c in COMMANDS if c.startswith(buf)]
+        if len(ms) == 1:
+            return ms[0] + " ", None
+        if len(ms) > 1:
+            cp = os.path.commonprefix(ms)
+            return (cp if len(cp) > len(buf) else buf), ms
+        return buf, None
+    # path completion on the last token
+    parts = buf.split(" ")
+    tok = parts[-1]
+    if not tok:
+        return buf, None
+    pat = os.path.expanduser(tok) + "*"
+    ms = sorted(glob.glob(pat))
+    if not ms:
+        return buf, None
+    if len(ms) == 1:
+        new = ms[0] + ("/" if os.path.isdir(ms[0]) else " ")
+        parts[-1] = new
+        return " ".join(parts), None
+    cp = os.path.commonprefix(ms)
+    if len(cp) > len(os.path.expanduser(tok)):
+        parts[-1] = cp
+        return " ".join(parts), None
+    return buf, [os.path.basename(m) for m in ms[:40]]
+
+def _redraw(prompt, buf):
+    out("\r\033[2K" + prompt + buf)
 
 def read_line(prompt, on_hotkey=None):
-    """Read a line at the main prompt. Returns ('line',text)/('eof','')/('exit','')."""
     if not RAW_OK:
         try:
             return ("line", input(prompt))
         except EOFError:
             return ("eof", "")
     buf = ""
+    hidx = len(HIST)
     out(prompt)
     for ev in KEYS:
         k = ev[0]
@@ -314,15 +478,26 @@ def read_line(prompt, on_hotkey=None):
         elif k == "bs":
             if buf:
                 buf = buf[:-1]; out("\b \b")
+        elif k == "tab":
+            buf, listing = complete(buf)
+            if listing:
+                out("\r\n  " + "  ".join(listing) + "\r\n")
+            _redraw(prompt, buf)
+        elif k == "up":
+            if HIST and hidx > 0:
+                hidx -= 1; buf = HIST[hidx]; _redraw(prompt, buf)
+        elif k == "down":
+            if hidx < len(HIST):
+                hidx += 1; buf = HIST[hidx] if hidx < len(HIST) else ""; _redraw(prompt, buf)
         elif k == "ctrld":
             if not buf:
                 out("\r\n"); return ("eof", "")
         elif k == "ctrlc":
             buf = ""; out("\r\n" + prompt)
         elif k == "settings" and on_hotkey:
-            on_hotkey("settings"); out("\r\033[2K" + prompt + buf)
+            on_hotkey("settings"); _redraw(prompt, buf)
         elif k == "f5" and on_hotkey:
-            on_hotkey("browser"); out("\r\033[2K" + prompt + buf)
+            on_hotkey("browser"); _redraw(prompt, buf)
         elif k == "char":
             buf += ev[1]; out(ev[1])
         elif k == "eof":
@@ -330,7 +505,6 @@ def read_line(prompt, on_hotkey=None):
     return ("eof", buf)
 
 def read_simple(prompt, startval=""):
-    """Read a line inside an alt-screen panel (no hotkeys). ESC cancels -> None."""
     buf = startval
     out(prompt + buf)
     for ev in KEYS:
@@ -340,43 +514,33 @@ def read_simple(prompt, startval=""):
         elif k == "bs":
             if buf:
                 buf = buf[:-1]; out("\b \b")
-        elif k in ("esc", "ctrld"):
-            out("\r\n"); return None
-        elif k == "ctrlc":
+        elif k in ("esc", "ctrld", "ctrlc"):
             out("\r\n"); return None
         elif k == "char":
             buf += ev[1]; out(ev[1])
     return None
 
 # =========================================================================================
-#  Position parsing + typed customization ("add a smiley face")
+#  decorations: typed add / remove / move  (glyphs, animations, widgets)
 # =========================================================================================
 GLYPHS = {
     "smiley": ":)", "smiley face": ":)", "smile": ":)", "happy": ":)", "happy face": ":)",
     "sad": ":(", "sad face": ":(", "frown": ":(", "wink": ";)", "tongue": ":P",
     "heart": "<3", "love": "<3", "star": "*", "sparkle": "*", "stars": "*",
-    "arrow": "->", "check": "[ok]", "checkmark": "[ok]", "tick": "[ok]",
-    "cross": "[x]", "x": "[x]", "dot": "o", "bullet": "o", "music": "♪", "note": "♪",
-    "sun": "☼", "fire": "(!)", "flag": "|>", "diamond": "<>",
+    "arrow": "->", "check": "[ok]", "tick": "[ok]", "cross": "[x]", "x": "[x]",
+    "dot": "o", "bullet": "o", "music": "♪", "note": "♪", "sun": "☼", "fire": "(!)",
+    "flag": "|>", "diamond": "<>",
 }
-# built-in animation presets (name -> frames)
 ANIMS = {
-    "jumping jacks": ["o/", "-o-", "\\o", "-o-"],
-    "jumping jack": ["o/", "-o-", "\\o", "-o-"],
-    "man": ["o/", "-o-", "\\o", "-o-"],
-    "wave": ["o/", "o-", "o\\", "o-"],
-    "run": [">o", "o>", ">o", "o>"],
-    "spin": ["|", "/", "-", "\\"],
-    "spinner": ["|", "/", "-", "\\"],
-    "clock": ["(.)", "(:)"],
-    "blink": ["(o)", "(-)"],
-    "heart beat": ["<3", "<>", "<3", " "],
-    "dots": [".  ", ".. ", "...", " .."],
-    "bounce": ["o  ", " o ", "  o", " o "],
+    "jumping jacks": ["o/", "-o-", "\\o", "-o-"], "jumping jack": ["o/", "-o-", "\\o", "-o-"],
+    "man": ["o/", "-o-", "\\o", "-o-"], "wave": ["o/", "o-", "o\\", "o-"],
+    "run": [">o", "o>", ">o", "o>"], "spin": ["|", "/", "-", "\\"], "spinner": ["|", "/", "-", "\\"],
+    "clock": ["(.)", "(:)"], "blink": ["(o)", "(-)"], "heart beat": ["<3", "<>", "<3", " "],
+    "dots": [".  ", ".. ", "...", " .."], "bounce": ["o  ", " o ", "  o", " o "],
 }
 SYS_WORDS = ("user", "users", "account", "password", "group", "package", "repo", "swap",
-             "disk", "partition", "service", "cron", "alias", "path", "wifi", "network",
-             "printer", "driver", "kernel", "mount", "firewall", "ssh", "key", "port")
+             "partition", "service", "cron", "alias", "printer", "driver", "kernel",
+             "mount", "firewall", "ssh", "port")
 POS_SPLIT = re.compile(r"\b(under|below|beneath|above|over|next to|beside|near|by the|"
                        r"in the|at the|on the|to the|top|bottom|corner|left|right|"
                        r"center|centre|middle)\b", re.I)
@@ -389,6 +553,11 @@ def clean_thing(s):
     s = re.sub(r"^(a|an|the|some|my)\s+", "", s, flags=re.I).strip()
     s = re.sub(r"\s+(please|pls|thanks|thx)$", "", s, flags=re.I).strip()
     return s
+
+def to_widget(thing):
+    t = clean_thing(thing).lower()
+    t = re.sub(r"\s+(meter|gauge|widget|monitor|usage|%|percent)\b.*$", "", t).strip()
+    return WIDGET_WORDS.get(t)
 
 def to_anim(thing):
     t = clean_thing(thing).lower()
@@ -417,7 +586,7 @@ def looks_like_decoration(thing):
     t = clean_thing(thing).lower()
     if not t:
         return False
-    if to_anim(thing) is not None or to_glyph(thing) is not None:
+    if to_widget(thing) or to_anim(thing) is not None or to_glyph(thing) is not None:
         return True
     if any(w in t for w in SYS_WORDS):
         return False
@@ -467,15 +636,17 @@ def where_label(row, side):
             (2, "L"): "below", (2, "R"): "under the time"}[(row, side)]
 
 def do_add(thing, pos_text):
+    wid = to_widget(thing)
     anim = to_anim(thing)
-    if anim is not None:
+    if wid:
+        deco = {"widget": wid}
+    elif anim is not None:
         deco = {"frames": anim, "speed": 1, "name": clean_thing(thing)[:20]}
     else:
         glyph = to_glyph(thing)
         text = glyph if glyph is not None else clean_thing(thing)[:24]
         if not text:
-            out(f"{C.gry}  not sure what to add — try  add a smiley face{C.r}\r\n")
-            return
+            out(f"{C.gry}  not sure what to add — try  add a smiley face{C.r}\r\n"); return
         deco = {"text": text}
     if pos_text is None:
         out(f"{C.cyn}  where should it go on screen?{C.r}  "
@@ -493,65 +664,155 @@ def do_remove(thing):
     if t in ("all", "everything", "decorations", "them", "it", "ui", "all of it"):
         n = len(DECOS); DECOS.clear(); save_decos(); repaint()
         out(f"{C.grn}  cleared {n} thing(s).{C.r}\r\n"); return
-    glyph = to_glyph(thing)
-    targets = {glyph} if glyph else set()
+    wid = to_widget(thing); glyph = to_glyph(thing)
+    targets = set()
+    if glyph: targets.add(glyph)
     targets.add(clean_thing(thing)[:24])
     before = len(DECOS)
     DECOS[:] = [d for d in DECOS
-                if d.get("text") not in targets and (d.get("name") or "").lower() != t]
+                if d.get("text") not in targets
+                and (d.get("name") or "").lower() != t
+                and not (wid and d.get("widget") == wid)]
     save_decos(); repaint()
     removed = before - len(DECOS)
     out((f"{C.grn}  removed {removed} thing(s).{C.r}" if removed
          else f"{C.gry}  nothing matching that on screen.{C.r}") + "\r\n")
 
 def do_move(thing, pos_text):
-    glyph = to_glyph(thing)
     t = clean_thing(thing).lower()
-    targets = {glyph} if glyph else set()
+    wid = to_widget(thing); glyph = to_glyph(thing)
+    targets = set()
+    if glyph: targets.add(glyph)
     targets.add(clean_thing(thing)[:24])
     anchor = anchor_from_text(pos_text)
     if anchor is None:
         out(f"{C.gry}  cancelled.{C.r}\r\n"); return
     moved = 0
     for d in DECOS:
-        if d.get("text") in targets or (d.get("name") or "").lower() == t:
+        if (d.get("text") in targets or (d.get("name") or "").lower() == t
+                or (wid and d.get("widget") == wid)):
             d["row"], d["side"] = anchor; moved += 1
     save_decos(); repaint()
     out((f"{C.grn}  moved it.{C.r}" if moved
          else f"{C.gry}  that isn't on screen yet.{C.r}") + "\r\n")
 
-def try_customize(line):
-    low = line.lower().strip()
-    if low in ("/settings", "/ui settings", "settings"):
-        open_settings(); return True
-    if low in ("/browser", "/web", "browser"):
-        open_browser(); return True
-    if low == "/ui" or low.startswith("/ui "):
-        arg = line[3:].strip().lower()
-        if arg in ("clear", "reset"):
-            DECOS.clear(); save_decos(); repaint()
-            out(f"{C.grn}  screen cleared.{C.r}\r\n"); return True
-        if not DECOS:
-            out(f"{C.gry}  nothing added yet. Try:  add a smiley face  (or Ctrl+- for Settings){C.r}\r\n")
-        else:
-            out(f"{C.b}  on screen:{C.r}\r\n")
-            for d in DECOS:
-                out(f"    {deco_label(d)}  {C.gry}— {where_label(d['row'], d['side'])}{C.r}\r\n")
-            out(f"  {C.gry}'/ui clear' removes everything, or Ctrl+- for Settings.{C.r}\r\n")
-        return True
-    m = MOVE_RE.match(line)
-    if m and looks_like_decoration(m.group(1)):
-        do_move(m.group(1), m.group(2)); return True
-    m = RM_RE.match(line)
-    if m and (looks_like_decoration(m.group(1)) or
-              clean_thing(m.group(1)).lower() in ("all", "everything", "decorations")):
-        do_remove(m.group(1)); return True
-    m = ADD_RE.match(line)
-    if m:
-        thing, pos = split_inline_position(m.group(1))
-        if looks_like_decoration(thing):
-            do_add(thing, pos); return True
-    return False
+# =========================================================================================
+#  offline survival kit
+# =========================================================================================
+_CALC_OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
+             ast.Div: operator.truediv, ast.Pow: operator.pow, ast.Mod: operator.mod,
+             ast.FloorDiv: operator.floordiv, ast.USub: operator.neg, ast.UAdd: operator.pos}
+
+def calc(expr):
+    def ev(n):
+        if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)):
+            return n.value
+        if isinstance(n, ast.BinOp) and type(n.op) in _CALC_OPS:
+            return _CALC_OPS[type(n.op)](ev(n.left), ev(n.right))
+        if isinstance(n, ast.UnaryOp) and type(n.op) in _CALC_OPS:
+            return _CALC_OPS[type(n.op)](ev(n.operand))
+        raise ValueError("bad expression")
+    return ev(ast.parse(expr, mode="eval").body)
+
+CONV = {
+    "km": ("len", 1000.0), "m": ("len", 1.0), "cm": ("len", 0.01), "mm": ("len", 0.001),
+    "mile": ("len", 1609.344), "miles": ("len", 1609.344), "mi": ("len", 1609.344),
+    "ft": ("len", 0.3048), "feet": ("len", 0.3048), "foot": ("len", 0.3048),
+    "in": ("len", 0.0254), "inch": ("len", 0.0254), "yd": ("len", 0.9144), "yard": ("len", 0.9144),
+    "kg": ("mass", 1.0), "g": ("mass", 0.001), "mg": ("mass", 1e-6),
+    "lb": ("mass", 0.453592), "lbs": ("mass", 0.453592), "oz": ("mass", 0.0283495),
+    "l": ("vol", 1.0), "ml": ("vol", 0.001), "gal": ("vol", 3.78541), "cup": ("vol", 0.236588),
+    "s": ("time", 1.0), "sec": ("time", 1.0), "min": ("time", 60.0), "h": ("time", 3600.0),
+    "hr": ("time", 3600.0), "day": ("time", 86400.0),
+}
+def convert(s):
+    m = re.match(r"\s*([-\d.]+)\s*([a-zA-Z]+)\s*(?:to|in|->)\s*([a-zA-Z]+)\s*$", s)
+    if not m:
+        return None
+    val = float(m.group(1)); u1 = m.group(2).lower(); u2 = m.group(3).lower()
+    temp = {"c": "C", "celsius": "C", "f": "F", "fahrenheit": "F", "k": "K", "kelvin": "K"}
+    if u1 in temp and u2 in temp:
+        a, b = temp[u1], temp[u2]
+        c = (val - 32) * 5 / 9 if a == "F" else (val - 273.15 if a == "K" else val)
+        r = c * 9 / 5 + 32 if b == "F" else (c + 273.15 if b == "K" else c)
+        return f"{val:g}{a} = {r:.2f}{b}"
+    if u1 in CONV and u2 in CONV and CONV[u1][0] == CONV[u2][0]:
+        r = val * CONV[u1][1] / CONV[u2][1]
+        return f"{val:g} {u1} = {r:g} {u2}"
+    return None
+
+def add_note(text):
+    with open(_p("notes.txt"), "a") as f:
+        f.write(time.strftime("%Y-%m-%d %H:%M") + "  " + text + "\n")
+
+def read_notes():
+    try:
+        return open(_p("notes.txt")).read().strip()
+    except Exception:
+        return ""
+
+def parse_duration(s):
+    m = re.match(r"\s*(\d+)\s*([smh]?)", s.strip())
+    if not m:
+        return None
+    n = int(m.group(1)); u = m.group(2)
+    return n * (3600 if u == "h" else 60 if u == "m" else 1)
+
+def start_timer(secs, label):
+    def run():
+        STOP.wait(secs)
+        if not STOP.is_set():
+            out(f"\r\n{C.yel}\a  ⏰ timer done{(' — ' + label) if label else ''} ({secs}s){C.r}\r\n")
+    threading.Thread(target=run, daemon=True).start()
+
+def find_files(name, limit=40):
+    hits = []
+    needle = name.lower()
+    for root, dirs, files in os.walk(home_dir()):
+        dirs[:] = [d for d in dirs if not d.startswith(".")][:50]
+        for fn in files:
+            if needle in fn.lower():
+                hits.append(os.path.join(root, fn))
+                if len(hits) >= limit:
+                    return hits
+    return hits
+
+def offline_dir():
+    d = os.path.join(cfg_dir(), "offline")
+    try:
+        os.makedirs(d, exist_ok=True)
+    except Exception:
+        pass
+    return d
+
+def save_offline_page(url, text):
+    safe = re.sub(r"[^\w.-]", "_", (url or "page"))[:60]
+    path = os.path.join(offline_dir(), f"{int(time.time())}_{safe}.txt")
+    with open(path, "w") as f:
+        f.write((url or "") + "\n\n" + text)
+    return path
+
+def list_offline_pages():
+    try:
+        return sorted(glob.glob(os.path.join(offline_dir(), "*.txt")))
+    except Exception:
+        return []
+
+# =========================================================================================
+#  command log
+# =========================================================================================
+def log_cmd(kind, cmd):
+    try:
+        with open(_p("commands.log"), "a") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [{kind}] {cmd}\n")
+    except Exception:
+        pass
+
+def read_log(n=25):
+    try:
+        return "".join(open(_p("commands.log")).readlines()[-n:]).rstrip()
+    except Exception:
+        return ""
 
 # =========================================================================================
 #  Settings panel (Ctrl+-)
@@ -565,18 +826,19 @@ def _alt_leave():
 def draw_settings():
     cols = shutil.get_terminal_size((80, 24)).columns
     out("\033[2J\033[H")
-    out(f"{C.cyn}{C.b}  {NAME} Settings{C.r}  {C.gry}— on-screen decorations{C.r}\r\n")
+    out(f"{C.cyn}{C.b}  {NAME} Settings{C.r}  {C.gry}— on-screen stuff & theme{C.r}\r\n")
     out(f"  {C.gry}" + "─" * (cols - 4) + f"{C.r}\r\n\r\n")
     if not DECOS:
         out(f"  {C.gry}(nothing added yet){C.r}\r\n")
     else:
         for i, d in enumerate(DECOS, 1):
-            kind = "anim" if d.get("frames") else "text"
+            kind = "widget" if d.get("widget") else ("anim" if d.get("frames") else "text")
             out(f"  {C.b}{i}{C.r}) {deco_label(d)}   {C.gry}[{kind}] — {where_label(d['row'], d['side'])}{C.r}\r\n")
     out("\r\n")
-    out(f"  {C.cyn}a{C.r} add text   {C.cyn}n{C.r} add animation   "
-        f"{C.cyn}e{C.r} move   {C.cyn}d{C.r} delete   {C.cyn}q{C.r} back\r\n")
-    out(f"  {C.gry}animations cycle each second — e.g. a man doing jumping jacks{C.r}\r\n")
+    out(f"  {C.cyn}a{C.r} add text   {C.cyn}n{C.r} add animation   {C.cyn}w{C.r} add widget   "
+        f"{C.cyn}t{C.r} theme\r\n")
+    out(f"  {C.cyn}e{C.r} move   {C.cyn}d{C.r} delete   {C.cyn}q{C.r} back\r\n")
+    out(f"  {C.gry}widgets (cpu/ram/temp/disk/net/wifi) update live; animations cycle each second{C.r}\r\n")
 
 def _ask_position():
     out(f"\r\n  {C.gry}position: under the time / top left / next to the time / below{C.r}\r\n")
@@ -589,11 +851,9 @@ def settings_add_text():
         return
     g = to_glyph(txt)
     text = g if g is not None else txt[:24]
-    pos = _ask_position()
-    a = anchor_from_text(pos)
-    if a is None:
-        return
-    DECOS.append({"text": text, "row": a[0], "side": a[1]}); save_decos()
+    a = anchor_from_text(_ask_position())
+    if a:
+        DECOS.append({"text": text, "row": a[0], "side": a[1]}); save_decos()
 
 def settings_add_anim():
     out(f"\r\n  {C.cyn}add animation{C.r}\r\n")
@@ -615,12 +875,26 @@ def settings_add_anim():
         speed = max(1, int(sp))
     except Exception:
         speed = 1
-    pos = _ask_position()
-    a = anchor_from_text(pos)
-    if a is None:
-        return
-    DECOS.append({"frames": frames, "speed": speed, "name": (name or "anim")[:20],
-                  "row": a[0], "side": a[1]}); save_decos()
+    a = anchor_from_text(_ask_position())
+    if a:
+        DECOS.append({"frames": frames, "speed": speed, "name": (name or "anim")[:20],
+                      "row": a[0], "side": a[1]}); save_decos()
+
+def settings_add_widget():
+    out(f"\r\n  {C.cyn}add widget{C.r}  {C.gry}cpu / ram / temp / disk / net / wifi / online{C.r}\r\n")
+    w = read_simple(f"{C.grn}  which ❯{C.r} ")
+    wid = to_widget(w or "")
+    if not wid:
+        out(f"  {C.gry}unknown widget.{C.r}\r\n"); time.sleep(1); return
+    a = anchor_from_text(_ask_position())
+    if a:
+        DECOS.append({"widget": wid, "row": a[0], "side": a[1]}); save_decos()
+
+def settings_theme():
+    out(f"\r\n  {C.cyn}theme{C.r}  {C.gry}{', '.join(THEMES)}{C.r}\r\n")
+    t = read_simple(f"{C.grn}  theme ❯{C.r} ")
+    if t and apply_theme(t):
+        set_setting("theme", t.lower())
 
 def settings_delete():
     if not DECOS:
@@ -643,30 +917,24 @@ def settings_move():
         return
     if not (0 <= i < len(DECOS)):
         return
-    pos = _ask_position()
-    a = anchor_from_text(pos)
-    if a is None:
-        return
-    DECOS[i]["row"], DECOS[i]["side"] = a; save_decos()
+    a = anchor_from_text(_ask_position())
+    if a:
+        DECOS[i]["row"], DECOS[i]["side"] = a; save_decos()
 
 def settings_loop():
     while True:
         draw_settings()
         ev = next(KEYS)
-        k = ev[0]
-        if k == "char":
+        if ev[0] == "char":
             ch = ev[1].lower()
-            if ch == "q":
-                return
-            elif ch == "a":
-                settings_add_text()
-            elif ch == "n":
-                settings_add_anim()
-            elif ch == "d":
-                settings_delete()
-            elif ch == "e":
-                settings_move()
-        elif k in ("esc", "ctrld", "settings"):
+            if ch == "q": return
+            elif ch == "a": settings_add_text()
+            elif ch == "n": settings_add_anim()
+            elif ch == "w": settings_add_widget()
+            elif ch == "t": settings_theme()
+            elif ch == "d": settings_delete()
+            elif ch == "e": settings_move()
+        elif ev[0] in ("esc", "ctrld", "settings"):
             return
 
 def open_settings():
@@ -675,46 +943,37 @@ def open_settings():
     _alt_enter()
     try:
         settings_loop()
-    except Exception as e:
+    except Exception:
         pass
     finally:
         _alt_leave()
 
 # =========================================================================================
-#  Text web browser (F5)
+#  text web browser (F5)  — with save-for-offline
 # =========================================================================================
 class _Reader(html.parser.HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.parts = []; self.links = []; self.skip = 0; self.href = None
     def handle_starttag(self, tag, attrs):
-        if tag in ("script", "style", "head", "noscript"):
-            self.skip += 1
-        if tag == "a":
-            self.href = dict(attrs).get("href")
+        if tag in ("script", "style", "head", "noscript"): self.skip += 1
+        if tag == "a": self.href = dict(attrs).get("href")
         if tag in ("p", "br", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "section"):
             self.parts.append("\n")
-        if tag == "li":
-            self.parts.append(" - ")
+        if tag == "li": self.parts.append(" - ")
     def handle_endtag(self, tag):
-        if tag in ("script", "style", "head", "noscript") and self.skip:
-            self.skip -= 1
-        if tag == "a":
-            self.href = None
-        if tag in ("p", "div", "h1", "h2", "h3", "tr", "section"):
-            self.parts.append("\n")
+        if tag in ("script", "style", "head", "noscript") and self.skip: self.skip -= 1
+        if tag == "a": self.href = None
+        if tag in ("p", "div", "h1", "h2", "h3", "tr", "section"): self.parts.append("\n")
     def handle_data(self, data):
-        if self.skip:
-            return
+        if self.skip: return
         t = re.sub(r"\s+", " ", data)
         if not t.strip():
-            if self.parts and not self.parts[-1].endswith((" ", "\n")):
-                self.parts.append(" ")
+            if self.parts and not self.parts[-1].endswith((" ", "\n")): self.parts.append(" ")
             return
         if self.href:
             n = len(self.links) + 1
-            self.links.append((self.href, t.strip()))
-            self.parts.append(f"{t.strip()}[{n}] ")
+            self.links.append((self.href, t.strip())); self.parts.append(f"{t.strip()}[{n}] ")
         else:
             self.parts.append(t)
 
@@ -733,10 +992,9 @@ def html_to_text(raw, base):
 def fetch_page(url):
     if not re.match(r"^https?://", url):
         url = "https://" + url
-    req = urllib.request.Request(url, headers={"User-Agent": "AIOS/1.2 (text browser)"})
+    req = urllib.request.Request(url, headers={"User-Agent": "AIOS/1.3 (text browser)"})
     with urllib.request.urlopen(req, timeout=15) as r:
-        final = r.geturl()
-        ctype = r.headers.get_content_type()
+        final = r.geturl(); ctype = r.headers.get_content_type()
         charset = r.headers.get_content_charset() or "utf-8"
         data = r.read(3_000_000)
     body = data.decode(charset, "ignore")
@@ -749,8 +1007,7 @@ def fetch_page(url):
 def draw_browser(url, status, lines, top, links, rows, cols):
     out("\033[2J\033[H")
     out(f"{C.cyn}{C.b}  {NAME} Browser{C.r}  {C.gry}(F5){C.r}\r\n")
-    bar = url or "no page loaded"
-    out(f"  {C.blu}{bar[:cols-4]}{C.r}\r\n")
+    out(f"  {C.blu}{(url or 'no page loaded')[:cols-4]}{C.r}\r\n")
     out(f"  {C.gry}" + "─" * (cols - 4) + f"{C.r}\r\n")
     win = rows - 7
     view = lines[top:top + win]
@@ -759,7 +1016,7 @@ def draw_browser(url, status, lines, top, links, rows, cols):
     for _ in range(max(0, win - len(view))):
         out("\r\n")
     out(f"  {C.gry}" + "─" * (cols - 4) + f"{C.r}\r\n")
-    hint = f"{C.cyn}u{C.r} url  {C.cyn}j/k{C.r} scroll  {C.cyn}f{C.r} follow link  {C.cyn}q{C.r} back"
+    hint = f"{C.cyn}u{C.r} url  {C.cyn}j/k{C.r} scroll  {C.cyn}f{C.r} link  {C.cyn}s{C.r} save offline  {C.cyn}o{C.r} offline  {C.cyn}q{C.r} back"
     if links:
         hint += f"   {C.gry}{len(links)} links{C.r}"
     out("  " + (status + "   " if status else "") + hint + "\r\n")
@@ -770,20 +1027,15 @@ def browser_loop():
     def rewrap(t):
         wrapped = []
         for para in t.split("\n"):
-            if not para.strip():
-                wrapped.append("")
-            else:
-                wrapped.extend(textwrap.wrap(para, width=cols - 4) or [""])
+            wrapped.extend(textwrap.wrap(para, width=cols - 4) or [""]) if para.strip() else wrapped.append("")
         return wrapped
-    # first prompt for a URL
     out("\033[2J\033[H")
-    out(f"{C.cyn}{C.b}  {NAME} Browser{C.r}  {C.gry}— needs an internet connection{C.r}\r\n\r\n")
+    out(f"{C.cyn}{C.b}  {NAME} Browser{C.r}  {C.gry}— needs internet (press o for saved offline pages){C.r}\r\n\r\n")
     first = read_simple(f"{C.grn}  url ❯{C.r} ")
     if first:
         try:
-            url, text, links = fetch_page(first); lines = rewrap(text); top = 0
-            status = f"{C.grn}loaded{C.r}"
-        except Exception as e:
+            url, text, links = fetch_page(first); lines = rewrap(text); top = 0; status = f"{C.grn}loaded{C.r}"
+        except Exception:
             status = f"{C.red}no connection / couldn't load{C.r}"
     while True:
         rows = shutil.get_terminal_size((80, 24)).lines
@@ -791,38 +1043,56 @@ def browser_loop():
         draw_browser(url, status, lines, top, links, rows, cols)
         status = ""
         ev = next(KEYS)
-        k = ev[0]
-        if k in ("esc", "ctrld"):
+        if ev[0] in ("esc", "ctrld"):
             return
-        if k == "char":
-            ch = ev[1].lower()
-            if ch == "q":
-                return
-            elif ch == "u":
-                out(f"\r\n{C.grn}  url ❯{C.r} ")
-                u = read_simple("")
-                if u:
-                    try:
-                        url, text, links = fetch_page(u); lines = rewrap(text); top = 0
-                        status = f"{C.grn}loaded{C.r}"
-                    except Exception:
-                        status = f"{C.red}no connection / couldn't load{C.r}"
-            elif ch == "j":
-                top = min(top + (rows - 8), max(0, len(lines) - 1))
-            elif ch == "k":
-                top = max(0, top - (rows - 8))
-            elif ch == "f" and links:
-                num = read_simple(f"\r\n{C.grn}  link # ❯{C.r} ")
+        if ev[0] != "char":
+            continue
+        ch = ev[1].lower()
+        if ch == "q":
+            return
+        elif ch == "u":
+            out(f"\r\n{C.grn}  url ❯{C.r} ")
+            u = read_simple("")
+            if u:
                 try:
-                    i = int(num) - 1
+                    url, text, links = fetch_page(u); lines = rewrap(text); top = 0; status = f"{C.grn}loaded{C.r}"
                 except Exception:
-                    i = -1
-                if 0 <= i < len(links):
-                    try:
-                        url, text, links = fetch_page(links[i][0]); lines = rewrap(text); top = 0
-                        status = f"{C.grn}loaded{C.r}"
-                    except Exception:
-                        status = f"{C.red}couldn't load{C.r}"
+                    status = f"{C.red}no connection / couldn't load{C.r}"
+        elif ch == "j":
+            top = min(top + (rows - 8), max(0, len(lines) - 1))
+        elif ch == "k":
+            top = max(0, top - (rows - 8))
+        elif ch == "s" and text:
+            try:
+                save_offline_page(url, text); status = f"{C.grn}saved for offline{C.r}"
+            except Exception:
+                status = f"{C.red}save failed{C.r}"
+        elif ch == "o":
+            pages = list_offline_pages()
+            if not pages:
+                status = f"{C.gry}no saved pages{C.r}"; continue
+            out("\033[2J\033[H" + f"{C.cyn}{C.b}  Offline pages{C.r}\r\n\r\n")
+            for i, pth in enumerate(pages[-30:], 1):
+                out(f"  {C.b}{i}{C.r}) {os.path.basename(pth)}\r\n")
+            num = read_simple(f"\r\n{C.grn}  open # ❯{C.r} ")
+            try:
+                sel = pages[-30:][int(num) - 1]
+                body = open(sel).read()
+                url = body.split("\n", 1)[0]; text = body.split("\n\n", 1)[-1]
+                lines = rewrap(text); top = 0; links = []; status = f"{C.grn}opened offline{C.r}"
+            except Exception:
+                status = f"{C.gry}cancelled{C.r}"
+        elif ch == "f" and links:
+            num = read_simple(f"\r\n{C.grn}  link # ❯{C.r} ")
+            try:
+                i = int(num) - 1
+            except Exception:
+                i = -1
+            if 0 <= i < len(links):
+                try:
+                    url, text, links = fetch_page(links[i][0]); lines = rewrap(text); top = 0; status = f"{C.grn}loaded{C.r}"
+                except Exception:
+                    status = f"{C.red}couldn't load{C.r}"
 
 def open_browser():
     if not RAW_OK:
@@ -836,7 +1106,33 @@ def open_browser():
         _alt_leave()
 
 # =========================================================================================
-#  Model plumbing
+#  self-update
+# =========================================================================================
+def do_update():
+    out(f"{C.gry}  checking {REPO_RAW} …{C.r}\r\n")
+    try:
+        req = urllib.request.Request(REPO_RAW, headers={"User-Agent": "AIOS-update"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            remote = r.read().decode("utf-8", "ignore")
+    except Exception as e:
+        out(f"{C.red}  couldn't reach GitHub ({e}). (Need internet.){C.r}\r\n"); return
+    m = re.search(r'VERSION\s*=\s*"([^"]+)"', remote)
+    rv = m.group(1) if m else "?"
+    if rv == VERSION:
+        out(f"{C.grn}  already up to date (v{VERSION}).{C.r}\r\n"); return
+    dest = os.path.join(home_dir(), ".local", "bin", "aios")
+    try:
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        with open(dest, "w") as f:
+            f.write(remote)
+        os.chmod(dest, 0o755)
+        out(f"{C.grn}  downloaded v{rv} to {dest}.{C.r}\r\n")
+        out(f"{C.gry}  run  sudo cp {dest} /usr/local/bin/aios  (or re-run the installer), then restart AIOS.{C.r}\r\n")
+    except Exception as e:
+        out(f"{C.red}  couldn't write update: {e}{C.r}\r\n")
+
+# =========================================================================================
+#  model plumbing
 # =========================================================================================
 def http_json(path, payload=None, timeout=5):
     url = OLLAMA + path
@@ -881,8 +1177,7 @@ def stream_chat(model, messages):
                 j = json.loads(line)
             except Exception:
                 continue
-            msg = j.get("message", {})
-            tok = msg.get("content", "")
+            tok = j.get("message", {}).get("content", "")
             if not tok:
                 continue
             if "<think>" in tok:
@@ -894,11 +1189,10 @@ def stream_chat(model, messages):
             yield tok
 
 def run_command(cmd):
+    log_cmd("run", cmd)
     try:
-        env = os.environ.copy()
-        env.setdefault("HOME", home_dir())
-        p = subprocess.run(["bash", "-lc", cmd], capture_output=True, text=True,
-                           timeout=120, env=env)
+        env = os.environ.copy(); env.setdefault("HOME", home_dir())
+        p = subprocess.run(["bash", "-lc", cmd], capture_output=True, text=True, timeout=120, env=env)
         out_ = (p.stdout or "") + (p.stderr or "")
         return (f"[exit {p.returncode}]\n" + out_).strip()[:8000]
     except subprocess.TimeoutExpired:
@@ -917,7 +1211,7 @@ def think_line(model):
 
 def header(model, models):
     out(C.cyn + BANNER + C.r + "\r\n")
-    out(f"    {C.dim}the ai that runs your computer · {NAME} v1.2{C.r}\r\n\r\n")
+    out(f"    {C.dim}the ai that runs your computer · {NAME} v{VERSION}{C.r}\r\n\r\n")
     if models is None:
         out(f"    {C.red}No model server found at {OLLAMA}.{C.r}\r\n")
         out(f"    {C.gry}Start one with:  ollama serve   (then: ollama pull qwen3:4b){C.r}\r\n\r\n")
@@ -928,27 +1222,97 @@ def header(model, models):
             f"{C.gry}· type{C.r} /help {C.gry}for commands{C.r}\r\n\r\n")
 
 HELP = (f"{C.b}  Commands{C.r}\r\n"
-        f"    {C.cyn}just type{C.r}        talk to {NAME} — it answers and runs the machine\r\n"
-        f"    {C.cyn}Ctrl+-{C.r}           open Settings (add clock decorations & animations)\r\n"
-        f"    {C.cyn}F5{C.r}               open the web browser (needs internet)\r\n"
-        f"    {C.cyn}add …{C.r}            e.g.  add a smiley face  /  add a man doing jumping jacks\r\n"
-        f"    {C.cyn}!<command>{C.r}       run a raw shell command (e.g.  !ls -la )\r\n"
-        f"    {C.cyn}/ui{C.r} [clear]      show or clear what you've added\r\n"
-        f"    {C.cyn}/settings{C.r}        same as Ctrl+-   {C.cyn}/browser{C.r}  same as F5\r\n"
-        f"    {C.cyn}/model{C.r} [name]    show or switch the model\r\n"
-        f"    {C.cyn}/models{C.r}          list installed models\r\n"
-        f"    {C.cyn}/clear{C.r}           forget the conversation so far\r\n"
-        f"    {C.cyn}/help{C.r}            this help     {C.cyn}/exit{C.r}  leave (Ctrl-D works)\r\n")
+        f"    {C.cyn}just type{C.r}      talk to {NAME} — it answers and runs the machine\r\n"
+        f"    {C.cyn}↑/↓{C.r}            history   {C.cyn}Tab{C.r} complete   {C.cyn}Ctrl+-{C.r} Settings   {C.cyn}F5{C.r} browser\r\n"
+        f"    {C.cyn}add …{C.r}          add a smiley / a man doing jumping jacks / a cpu meter …\r\n"
+        f"    {C.cyn}!cmd{C.r}           run a raw shell command yourself\r\n"
+        f"    {C.b}  offline kit (works with no WiFi){C.r}\r\n"
+        f"    {C.cyn}/calc{C.r} 2*21     {C.cyn}/convert{C.r} 10 km to miles   {C.cyn}/timer{C.r} 5m\r\n"
+        f"    {C.cyn}/note{C.r} text     {C.cyn}/notes{C.r}   {C.cyn}/find{C.r} report.pdf   {C.cyn}/offline{C.r} (saved pages)\r\n"
+        f"    {C.b}  system{C.r}\r\n"
+        f"    {C.cyn}/theme{C.r} matrix  {C.cyn}/log{C.r}   {C.cyn}/update{C.r}   {C.cyn}/model{C.r} /models /clear /help /exit\r\n")
 
-def emit_stream(s):
+def emit(s):
     with OUT_LOCK:
         sys.stdout.write(s); sys.stdout.flush()
 
+def handle_local(line):
+    """Offline/system slash-commands. Returns True if handled."""
+    low = line.lower().strip()
+    cmd, _, arg = line.partition(" ")
+    cmd = cmd.lower(); arg = arg.strip()
+    if low in ("/settings", "settings", "/ui settings"):
+        open_settings(); return True
+    if low in ("/browser", "/web", "browser"):
+        open_browser(); return True
+    if cmd == "/theme":
+        if apply_theme(arg):
+            set_setting("theme", arg.lower()); out(f"{C.grn}  theme → {arg.lower()}{C.r}\r\n")
+        else:
+            out(f"{C.gry}  themes: {', '.join(THEMES)}{C.r}\r\n")
+        return True
+    if cmd == "/calc":
+        try:
+            out(f"{C.grn}  = {calc(arg)}{C.r}\r\n")
+        except Exception:
+            out(f"{C.gry}  couldn't calculate that.{C.r}\r\n")
+        return True
+    if cmd == "/convert":
+        res = convert(arg)
+        out((f"{C.grn}  {res}{C.r}" if res else f"{C.gry}  try: /convert 10 km to miles{C.r}") + "\r\n")
+        return True
+    if cmd == "/note":
+        if arg:
+            add_note(arg); out(f"{C.grn}  noted.{C.r}\r\n")
+        else:
+            out(f"{C.gry}  usage: /note buy milk{C.r}\r\n")
+        return True
+    if low == "/notes":
+        n = read_notes()
+        out((f"{C.gry}" + n.replace("\n", "\r\n") + f"{C.r}") if n else f"{C.gry}  no notes yet.{C.r}")
+        out("\r\n"); return True
+    if cmd == "/timer":
+        secs = parse_duration(arg)
+        if secs:
+            start_timer(secs, ""); out(f"{C.grn}  timer set for {secs}s.{C.r}\r\n")
+        else:
+            out(f"{C.gry}  usage: /timer 10  |  /timer 5m  |  /timer 1h{C.r}\r\n")
+        return True
+    if cmd == "/find":
+        if not arg:
+            out(f"{C.gry}  usage: /find report.pdf{C.r}\r\n"); return True
+        hits = find_files(arg)
+        if hits:
+            out("  " + "\r\n  ".join(hits) + "\r\n")
+        else:
+            out(f"{C.gry}  nothing found under your home folder.{C.r}\r\n")
+        return True
+    if low == "/offline":
+        pages = list_offline_pages()
+        if not pages:
+            out(f"{C.gry}  no saved pages. In the browser (F5), press 's' to save one.{C.r}\r\n")
+        else:
+            out(f"{C.b}  saved offline pages:{C.r}\r\n")
+            for pth in pages[-30:]:
+                out(f"    {os.path.basename(pth)}\r\n")
+            out(f"  {C.gry}open them in the browser (F5 → 'o').{C.r}\r\n")
+        return True
+    if low == "/log":
+        lg = read_log()
+        out((lg.replace("\n", "\r\n") if lg else f"{C.gry}  nothing logged yet.{C.r}") + "\r\n")
+        return True
+    if low in ("/update", "/upgrade"):
+        do_update(); return True
+    if low in ("/version", "/about"):
+        out(f"{C.gry}  {NAME} v{VERSION}{C.r}\r\n"); return True
+    return False
+
+# =========================================================================================
 def main():
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     os.environ.setdefault("TERM", "linux")
     print("\033[2J\033[H", end="")
-    load_decos()
+    load_decos(); load_settings(); load_history()
 
     models = list_models()
     if models is None and shutil.which("ollama"):
@@ -967,13 +1331,11 @@ def main():
     model = pick_model(models)
 
     global KEYS
-    enter_raw()
-    KEYS = key_events()
-    setup_screen()
-    header(model, models)
+    enter_raw(); KEYS = key_events()
+    setup_screen(); header(model, models)
     if ENABLE_BAR:
         threading.Thread(target=status_loop, daemon=True).start()
-        repaint()
+        sample_sys(); repaint()
 
     def on_hotkey(name):
         if name == "settings":
@@ -982,6 +1344,11 @@ def main():
             open_browser()
 
     history = [{"role": "system", "content": SYSTEM.format(name=NAME)}]
+    # restore previous conversation if present
+    saved = load_json("chat.json", None)
+    if isinstance(saved, list) and saved:
+        history = [history[0]] + [m for m in saved if isinstance(m, dict) and m.get("role") != "system"][-30:]
+
     try:
         while True:
             BUSY.clear()
@@ -991,6 +1358,8 @@ def main():
             line = (line or "").strip()
             if not line:
                 continue
+            if not HIST or HIST[-1] != line:
+                HIST.append(line); save_history()
             BUSY.set()
 
             if line in ("/exit", "/quit", "exit", "quit"):
@@ -998,11 +1367,12 @@ def main():
             if line in ("/help", "help", "?"):
                 out(HELP); continue
             if line == "/clear":
-                history = history[:1]; out(f"{C.gry}  memory cleared.{C.r}\r\n"); continue
+                history = history[:1]; save_json("chat.json", [])
+                out(f"{C.gry}  memory cleared.{C.r}\r\n"); continue
             if line == "/models":
                 ms = list_models()
                 out("  " + ("\r\n  ".join(ms) if ms else "none") + "\r\n"); continue
-            if line.startswith("/model"):
+            if line.startswith("/model") and line.strip() != "/models":
                 parts = line.split(maxsplit=1)
                 if len(parts) == 2:
                     model = parts[1].strip(); out(f"{C.gry}  model → {model}{C.r}\r\n")
@@ -1010,12 +1380,13 @@ def main():
                     out(f"{C.gry}  current model: {model or 'none'}{C.r}\r\n")
                 continue
             if line.startswith("!"):
+                log_cmd("!", line[1:].strip())
                 out(C.gry + run_command(line[1:].strip()).replace("\n", "\r\n") + C.r + "\r\n")
                 continue
-
+            if line.startswith("/") and handle_local(line):
+                continue
             if try_customize(line):
                 continue
-
             if not model:
                 out(f"{C.red}  No model loaded. Start Ollama and pull one, or set AIOS_MODEL.{C.r}\r\n")
                 continue
@@ -1024,7 +1395,7 @@ def main():
             steps = 0
             while steps < 12:
                 steps += 1
-                emit_stream((think_line(model) + "\r\n  ") if steps == 1 else "  ")
+                emit((think_line(model) + "\r\n  ") if steps == 1 else "  ")
                 buf = ""; printed = 0; in_run = False
                 try:
                     for tok in stream_chat(model, history):
@@ -1033,14 +1404,14 @@ def main():
                             in_run = True
                             pre = buf.split("<run>")[0]
                             if len(pre) > printed:
-                                emit_stream(pre[printed:].replace("\n", "\r\n  ")); printed = len(pre)
+                                emit(pre[printed:].replace("\n", "\r\n  ")); printed = len(pre)
                         if in_run:
                             continue
                         safe = buf[:-5] if len(buf) > 5 else ""
                         if len(safe) > printed:
-                            emit_stream(safe[printed:].replace("\n", "\r\n  ")); printed = len(safe)
+                            emit(safe[printed:].replace("\n", "\r\n  ")); printed = len(safe)
                     if not in_run and len(buf) > printed:
-                        emit_stream(buf[printed:].replace("\n", "\r\n  "))
+                        emit(buf[printed:].replace("\n", "\r\n  "))
                 except urllib.error.URLError:
                     out(f"\r\n{C.red}  lost the model server. Is it still running?{C.r}\r\n")
                     history.pop(); break
@@ -1055,8 +1426,7 @@ def main():
                 history.append({"role": "assistant", "content": buf.strip()})
                 if DANGER.search(cmd):
                     if not confirm(cmd):
-                        history.append({"role": "user",
-                                        "content": "[the user declined to run that command]"})
+                        history.append({"role": "user", "content": "[the user declined to run that command]"})
                         out(f"{C.gry}  skipped.{C.r}\r\n"); continue
                 out(f"{C.blu}  ⟫ {cmd}{C.r}\r\n")
                 res = run_command(cmd)
@@ -1065,10 +1435,38 @@ def main():
                 history.append({"role": "user", "content": f"[output of `{cmd}`]\n{res}"})
             if len(history) > 40:
                 history = history[:1] + history[-30:]
+            save_json("chat.json", history[1:][-30:])
     finally:
-        STOP.set()
-        leave_raw()
-        restore_screen()
+        STOP.set(); leave_raw(); restore_screen()
+
+def try_customize(line):
+    low = line.lower().strip()
+    if low == "/ui" or low.startswith("/ui "):
+        arg = line[3:].strip().lower()
+        if arg in ("clear", "reset"):
+            DECOS.clear(); save_decos(); repaint()
+            out(f"{C.grn}  screen cleared.{C.r}\r\n"); return True
+        if not DECOS:
+            out(f"{C.gry}  nothing added yet. Try:  add a cpu meter  (or Ctrl+- for Settings){C.r}\r\n")
+        else:
+            out(f"{C.b}  on screen:{C.r}\r\n")
+            for d in DECOS:
+                out(f"    {deco_label(d)}  {C.gry}— {where_label(d['row'], d['side'])}{C.r}\r\n")
+            out(f"  {C.gry}'/ui clear' removes everything, or Ctrl+- for Settings.{C.r}\r\n")
+        return True
+    m = MOVE_RE.match(line)
+    if m and looks_like_decoration(m.group(1)):
+        do_move(m.group(1), m.group(2)); return True
+    m = RM_RE.match(line)
+    if m and (looks_like_decoration(m.group(1)) or
+              clean_thing(m.group(1)).lower() in ("all", "everything", "decorations")):
+        do_remove(m.group(1)); return True
+    m = ADD_RE.match(line)
+    if m:
+        thing, pos = split_inline_position(m.group(1))
+        if looks_like_decoration(thing):
+            do_add(thing, pos); return True
+    return False
 
 if __name__ == "__main__":
     try:

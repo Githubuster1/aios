@@ -24,7 +24,7 @@ c.select_font_face("monospace",0,1);c.set_font_size(66);c.set_source_rgb(0.29,0.
 e=c.text_extents("AIOS");c.move_to((W-e[2])/2-e[0],(W+e[3])/2);c.show_text("AIOS")
 s.write_to_png("AppDir/aios.png")
 PY
-[ -f AppDir/aios.png ] || printf '\x89PNG\r\n' > AppDir/aios.png   # placeholder if no cairo
+if [ ! -f AppDir/aios.png ]; then python3 -c "import base64;open('AppDir/aios.png','wb').write(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=='))"; fi
 cp AppDir/aios.png AppDir/.DirIcon 2>/dev/null || true
 cat > AppDir/aios.desktop <<'D'
 [Desktop Entry]
