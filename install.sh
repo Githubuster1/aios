@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# AIOS installer — sets up everything so AIOS "just works" on every boot.
+# AIOS installer — sets up the AIOS GUI so it "just works" on boot.
 # Run once:   sudo ./install.sh
-# It is idempotent: safe to re-run to update.
+# Idempotent: safe to re-run to update.
 set -euo pipefail
 
 if [ "$(id -u)" != "0" ]; then
@@ -9,76 +9,100 @@ if [ "$(id -u)" != "0" ]; then
   exec sudo -E bash "$0" "$@"
 fi
 
-# Who is the real user (so the shell runs as them, not root)
 TARGET_USER="${SUDO_USER:-$(logname 2>/dev/null || echo root)}"
 HOME_DIR="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
 [ -n "$HOME_DIR" ] || HOME_DIR="/home/$TARGET_USER"
 MODEL="${AIOS_MODEL:-qwen2.5:0.5b}"
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-SRC=""
-for cand in "$HERE/aios" "$HERE/src/aios" "$HERE/usr/bin/aios"; do
-  [ -f "$cand" ] && SRC="$cand" && break
-done
-if [ -z "$SRC" ]; then
-  echo "ERROR: can't find the 'aios' script next to this installer." >&2
-  exit 1
-fi
-FUNSRC=""; GPSSRC=""
-for cand in "$(dirname "$SRC")/aios_fun.py" "$HERE/aios_fun.py" "$HERE/src/aios_fun.py"; do
-  [ -f "$cand" ] && FUNSRC="$cand" && break
-done
-for cand in "$(dirname "$SRC")/aios_gps.py" "$HERE/aios_gps.py" "$HERE/src/aios_gps.py"; do
-  [ -f "$cand" ] && GPSSRC="$cand" && break
-done
+find_src() { for c in "$@"; do [ -f "$c" ] && { echo "$c"; return; }; done; }
+SRC="$(find_src "$HERE/aios" "$HERE/src/aios" "$HERE/usr/bin/aios")"
+if [ -z "$SRC" ]; then echo "ERROR: can't find the 'aios' script next to this installer." >&2; exit 1; fi
+D="$(dirname "$SRC")"
+GUISRC="$(find_src "$D/aios_gui.py" "$HERE/aios_gui.py" "$HERE/src/aios_gui.py")"
+FUNSRC="$(find_src "$D/aios_fun.py" "$HERE/aios_fun.py" "$HERE/src/aios_fun.py")"
+GPSSRC="$(find_src "$D/aios_gps.py" "$HERE/aios_gps.py" "$HERE/src/aios_gps.py")"
+SURVSRC="$(find_src "$D/aios_survival.py" "$HERE/aios_survival.py" "$HERE/src/aios_survival.py")"
 
 echo "==> Installing AIOS for user '$TARGET_USER' (home: $HOME_DIR)"
 
-# 1) the shell itself -> boot path + the user's own ~/.local/bin
-install -m755 "$SRC" /usr/local/bin/aios
+# 1) core files -> /usr/local/bin (and a copy in the user's ~/.local/bin)
 install -d -o "$TARGET_USER" -g "$TARGET_USER" "$HOME_DIR/.local/bin"
+install -m755 "$SRC" /usr/local/bin/aios
 install -m755 -o "$TARGET_USER" -g "$TARGET_USER" "$SRC" "$HOME_DIR/.local/bin/aios"
-if [ -n "$FUNSRC" ]; then
-  install -m644 "$FUNSRC" /usr/local/bin/aios_fun.py
-  install -m644 -o "$TARGET_USER" -g "$TARGET_USER" "$FUNSRC" "$HOME_DIR/.local/bin/aios_fun.py"
-fi
-if [ -n "$GPSSRC" ]; then
-  install -m644 "$GPSSRC" /usr/local/bin/aios_gps.py
-  install -m644 -o "$TARGET_USER" -g "$TARGET_USER" "$GPSSRC" "$HOME_DIR/.local/bin/aios_gps.py"
-fi
+put() { # put <src> <name> <mode>
+  [ -n "$1" ] || return 0
+  install -m"$3" "$1" "/usr/local/bin/$2"
+  install -m"$3" -o "$TARGET_USER" -g "$TARGET_USER" "$1" "$HOME_DIR/.local/bin/$2"
+}
+put "$GUISRC"  aios_gui.py      644
+put "$FUNSRC"  aios_fun.py      644
+put "$GPSSRC"  aios_gps.py      644
+put "$SURVSRC" aios_survival.py 644
 
-# 2) Ollama — install if missing, then make it start on the AIOS (multi-user) boot
+# a small launcher the X session runs
+cat > /usr/local/bin/aios-gui <<EOF
+#!/bin/sh
+export AIOS_MODEL="\${AIOS_MODEL:-$MODEL}"
+exec python3 /usr/local/bin/aios_gui.py "\$@"
+EOF
+chmod 755 /usr/local/bin/aios-gui
+
+# 2) dependencies: Python Tk + a minimal X (and a tiny WM for proper fullscreen)
+if command -v apt-get >/dev/null 2>&1; then
+  echo "==> Installing GUI dependencies (python3-tk, X, matchbox)…"
+  apt-get update -qq || true
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -q \
+    python3-tk xserver-xorg xinit x11-xserver-utils matchbox-window-manager \
+    >/dev/null 2>&1 || echo "   (some packages may be missing — install python3-tk + xinit manually if the GUI won't start)"
+else
+  echo "   (no apt — make sure python3-tk, xinit and an X server are installed)"
+fi
+# allow the user to start X from the service
+install -d /etc/X11
+cat > /etc/X11/Xwrapper.config <<EOF
+allowed_users=anybody
+needs_root_rights=yes
+EOF
+
+# 3) the X session script (.xinitrc) — tiny WM (if present) then the GUI, fullscreen
+cat > "$HOME_DIR/.xinitrc" <<'EOF'
+#!/bin/sh
+xset -dpms s off 2>/dev/null || true
+command -v matchbox-window-manager >/dev/null 2>&1 && matchbox-window-manager -use_titlebar no &
+exec /usr/local/bin/aios-gui
+EOF
+chown "$TARGET_USER":"$TARGET_USER" "$HOME_DIR/.xinitrc"
+chmod 755 "$HOME_DIR/.xinitrc"
+
+# 4) Ollama — make it start on the AIOS boot
 if ! command -v ollama >/dev/null 2>&1; then
   echo "==> Ollama not found. Install it from https://ollama.com/download, then re-run." >&2
 else
   systemctl enable ollama.service >/dev/null 2>&1 || true
-  # ollama.service is normally wanted by default.target (graphical); the AIOS boot
-  # uses multi-user.target, so pull it in there too:
   systemctl add-wants multi-user.target ollama.service >/dev/null 2>&1 || true
 fi
 
-# 3) the AIOS boot service — runs on tty1 only when the GRUB entry passes `aios`
+# 5) boot service — runs X+GUI on tty1, only when GRUB passes `aios` on the kernel cmdline
 cat > /etc/systemd/system/aios.service <<EOF
 [Unit]
-Description=AIOS — the AI that runs your computer
+Description=AIOS — graphical AI OS
 ConditionKernelCommandLine=aios
 Conflicts=getty@tty1.service
 After=ollama.service systemd-user-sessions.service plymouth-quit-wait.service
 
 [Service]
-Type=idle
+Type=simple
 User=$TARGET_USER
 WorkingDirectory=$HOME_DIR
+PAMName=login
 Environment=HOME=$HOME_DIR
 Environment=AIOS_MODEL=$MODEL
-Environment=TERM=linux
-ExecStart=/usr/local/bin/aios
-StandardInput=tty
-StandardOutput=tty
-StandardError=tty
+Environment=XAUTHORITY=$HOME_DIR/.Xauthority
 TTYPath=/dev/tty1
 TTYReset=yes
 TTYVHangup=yes
+ExecStart=/usr/bin/startx /usr/local/bin/aios-gui -- :0 vt1 -keeptty
 Restart=no
 
 [Install]
@@ -87,20 +111,19 @@ EOF
 systemctl daemon-reload
 systemctl enable aios.service >/dev/null 2>&1 || true
 
-# 4) a GRUB menu entry that boots into AIOS (only add if not already there)
+# 6) a GRUB menu entry that boots AIOS (add once)
 UUID="$(findmnt -no UUID / 2>/dev/null || true)"
 KVER="$(uname -r)"
-if [ -n "$UUID" ] && ! grep -q "AI shell" /boot/grub/grub.cfg 2>/dev/null; then
+if [ -n "$UUID" ] && ! grep -q "menuentry 'AIOS" /boot/grub/grub.cfg 2>/dev/null; then
   cat >> /etc/grub.d/40_custom <<EOF
 
-menuentry 'AIOS — boot into the AI shell' {
+menuentry 'AIOS — boot the AI OS' {
     search --no-floppy --fs-uuid --set=root $UUID
     linux /boot/vmlinuz-$KVER root=UUID=$UUID ro systemd.unit=multi-user.target aios
     initrd /boot/initrd.img-$KVER
 }
 EOF
   chmod +x /etc/grub.d/40_custom
-  # make sure the menu actually shows
   if grep -q '^GRUB_TIMEOUT_STYLE=hidden' /etc/default/grub; then
     sed -i 's/^GRUB_TIMEOUT_STYLE=hidden/GRUB_TIMEOUT_STYLE=menu/' /etc/default/grub
   fi
@@ -111,7 +134,7 @@ else
   echo "==> GRUB entry already present (or / UUID not found) — skipping."
 fi
 
-# 5) make sure there's a model to talk to
+# 7) make sure there's a model to talk to
 if command -v ollama >/dev/null 2>&1; then
   systemctl start ollama.service >/dev/null 2>&1 || true
   sleep 2
@@ -123,7 +146,8 @@ if command -v ollama >/dev/null 2>&1; then
 fi
 
 echo
-echo "  ✅ AIOS is installed."
-echo "     Reboot, and pick  'AIOS — boot into the AI shell'  at the GRUB menu."
-echo "     Ollama now starts automatically — no per-boot commands needed."
+echo "  ✅ AIOS (GUI) is installed."
+echo "     Reboot and pick  'AIOS — boot the AI OS'  at the GRUB menu."
+echo "     Your normal desktop still boots by default; AIOS is the extra entry."
+echo "     Prefer the old text shell? Run  aios  in a terminal anytime."
 echo

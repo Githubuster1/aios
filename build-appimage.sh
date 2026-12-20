@@ -11,8 +11,9 @@ if [ ! -x "$TOOL" ]; then
 fi
 rm -rf AppDir && mkdir -p AppDir/usr/bin
 install -m755 aios AppDir/usr/bin/aios
-[ -f aios_fun.py ] && install -m644 aios_fun.py AppDir/usr/bin/aios_fun.py
-[ -f aios_gps.py ] && install -m644 aios_gps.py AppDir/usr/bin/aios_gps.py
+for mod in aios_gui.py aios_fun.py aios_gps.py aios_survival.py; do
+  [ -f "$mod" ] && install -m644 "$mod" "AppDir/usr/bin/$mod"
+done
 install -m755 install.sh AppDir/install.sh
 # tiny icon
 python3 - <<'PY' 2>/dev/null || : 
@@ -42,8 +43,9 @@ cat > AppDir/AppRun <<'R'
 HERE="$(dirname "$(readlink -f "$0")")"
 TMP="$(mktemp -d)"
 cp "$HERE/usr/bin/aios" "$TMP/aios"; cp "$HERE/install.sh" "$TMP/install.sh"
-cp "$HERE/usr/bin/aios_fun.py" "$TMP/aios_fun.py" 2>/dev/null || true
-cp "$HERE/usr/bin/aios_gps.py" "$TMP/aios_gps.py" 2>/dev/null || true
+for mod in aios_gui.py aios_fun.py aios_gps.py aios_survival.py; do
+    cp "$HERE/usr/bin/$mod" "$TMP/$mod" 2>/dev/null || true
+done
 chmod +x "$TMP/install.sh" "$TMP/aios"
 echo "Installing AIOS — you'll be asked for your password…"
 if command -v pkexec >/dev/null 2>&1 && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
