@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
-"""
-AIOS — the AI that runs your computer.
-No GUI. Boot to one prompt and talk to an offline local model (Ollama) that runs the machine.
-Pure Python standard library.
-
-v1.3 — command history + tab-completion, persistent chat, live system widgets
-       (cpu/ram/temp/disk/net/wifi), colour themes, a command log, self-update,
-       and an offline survival kit (calc, notes, timer, convert, find, offline pages)
-       for when the WiFi dies.
-"""
+"""AIOS — offline AI-as-an-OS. See https://github.com/Githubuster1/aios"""
 import json, os, sys, subprocess, urllib.request, urllib.error, urllib.parse
 import signal, shutil, time, re, threading, textwrap, html.parser, glob, ast, operator, math, socket
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    import aios_fun
+except Exception:
+    aios_fun = None
+try:
+    import aios_gps
+except Exception:
+    aios_gps = None
 
-VERSION = "1.4"
-REPO_RAW = "https://raw.githubusercontent.com/Githubuster1/aios/main/aios"
+VERSION = "1.5"
+REPO_BASE = "https://raw.githubusercontent.com/Githubuster1/aios/main"
+REPO_RAW = REPO_BASE + "/aios"
 
 def home_dir():
     h = os.environ.get("HOME")
@@ -417,9 +418,41 @@ def key_events():
 
 KEYS = None
 
+def poll_key(timeout):
+    """Non-blocking key read for games/animations: token tuple or None."""
+    import select
+    if not RAW_OK:
+        return None
+    r, _2, _3 = select.select([STDIN], [], [], timeout)
+    if not r:
+        return None
+    return next(KEYS)
+
+def fun_ctx():
+    import types
+    return types.SimpleNamespace(
+        out=out, C=C, poll=poll_key, key=lambda: next(KEYS),
+        rc=lambda: (shutil.get_terminal_size((80, 24)).columns,
+                    shutil.get_terminal_size((80, 24)).lines),
+        read_simple=read_simple)
+
+def run_fun(which):
+    if not aios_fun:
+        out(f"{C.gry}  entertainment module not found (reinstall to get games).{C.r}\r\n"); return
+    if not RAW_OK:
+        out(f"{C.gry}  games need an interactive terminal.{C.r}\r\n"); return
+    _alt_enter()
+    try:
+        (aios_fun.games_menu if which == "games" else aios_fun.shows_menu)(fun_ctx())
+    except Exception as e:
+        out(f"{C.red}  oops: {e}{C.r}\r\n")
+    finally:
+        _alt_leave()
+
 COMMANDS = ["/help", "/exit", "/clear", "/model", "/models", "/ui", "/settings", "/browser",
             "/theme", "/calc", "/note", "/notes", "/timer", "/convert", "/find", "/log",
-            "/offline", "/gps", "/update", "/version"]
+            "/offline", "/gps", "/games", "/play", "/watch", "/joke", "/dice", "/flip",
+            "/8ball", "/fortune", "/update", "/version"]
 
 def complete(buf):
     """Return (newbuf, listing_or_None)."""
@@ -786,106 +819,8 @@ def list_offline_pages():
 
 GPS_FIX = {}   # {lat, lon, alt, sats, source, when}
 
-def _nmea_to_deg(v, hemi):
-    try:
-        v = float(v)
-    except Exception:
-        return None
-    d = int(v // 100); m = v - d * 100
-    dec = d + m / 60.0
-    return -dec if hemi in ("S", "W") else dec
-
-def _parse_nmea(line):
-    if not line.startswith("$"):
-        return None
-    p = line.split(",")
-    t = p[0][3:] if len(p[0]) >= 6 else ""
-    if t == "GGA" and len(p) > 9 and p[6] not in ("", "0"):
-        lat = _nmea_to_deg(p[2], p[3]); lon = _nmea_to_deg(p[4], p[5])
-        if lat is None or lon is None:
-            return None
-        fx = {"lat": lat, "lon": lon}
-        try: fx["alt"] = float(p[9])
-        except Exception: pass
-        try: fx["sats"] = int(p[7])
-        except Exception: pass
-        return fx
-    if t == "RMC" and len(p) > 6 and p[2] == "A":
-        lat = _nmea_to_deg(p[3], p[4]); lon = _nmea_to_deg(p[5], p[6])
-        if lat is None or lon is None:
-            return None
-        return {"lat": lat, "lon": lon}
-    return None
-
-def _gpsd_fix():
-    try:
-        s = socket.create_connection(("127.0.0.1", 2947), timeout=1)
-        s.sendall(b'?WATCH={"enable":true,"json":true};\n')
-        s.settimeout(2)
-        end = time.time() + 4; data = b""
-        while time.time() < end:
-            try:
-                chunk = s.recv(4096)
-            except socket.timeout:
-                break
-            if not chunk:
-                break
-            data += chunk
-            for line in data.split(b"\n"):
-                try:
-                    j = json.loads(line)
-                except Exception:
-                    continue
-                if j.get("class") == "TPV" and j.get("lat") is not None:
-                    s.close()
-                    return {"lat": j["lat"], "lon": j["lon"], "alt": j.get("alt"),
-                            "sats": None, "source": "gpsd"}
-            data = data[data.rfind(b"\n") + 1:]
-        s.close()
-    except Exception:
-        pass
-    return None
-
-def _serial_fix():
-    import select
-    for dev in sorted(glob.glob("/dev/ttyACM*") + glob.glob("/dev/ttyUSB*")) + ["/dev/ttyAMA0"]:
-        if not os.path.exists(dev):
-            continue
-        try:
-            fd = os.open(dev, os.O_RDONLY | os.O_NONBLOCK)
-        except Exception:
-            continue
-        try:
-            buf = b""; end = time.time() + 3
-            while time.time() < end:
-                r, _2, _3 = select.select([fd], [], [], 0.5)
-                if not r:
-                    continue
-                try:
-                    chunk = os.read(fd, 4096)
-                except Exception:
-                    break
-                if not chunk:
-                    continue
-                buf += chunk
-                while b"\n" in buf:
-                    raw, buf = buf.split(b"\n", 1)
-                    fx = _parse_nmea(raw.decode("ascii", "ignore").strip())
-                    if fx:
-                        fx["source"] = dev
-                        return fx
-        finally:
-            try:
-                os.close(fd)
-            except Exception:
-                pass
-    return None
-
-def gps_has_device():
-    return bool(glob.glob("/dev/ttyACM*") + glob.glob("/dev/ttyUSB*")) or os.path.exists("/dev/ttyAMA0")
-
 def gps_read_once():
-    fx = _gpsd_fix() or _serial_fix()
+    fx = (aios_gps._gpsd_fix() or aios_gps._serial_fix()) if aios_gps else None
     if fx:
         fx["when"] = time.time()
         GPS_FIX.clear(); GPS_FIX.update(fx)
@@ -895,18 +830,11 @@ def gps_poll():
     """Background: keep GPS_FIX fresh if a receiver/gpsd is present."""
     while not STOP.is_set():
         try:
-            if gps_has_device() or _gpsd_running():
+            if aios_gps and (aios_gps.gps_has_device() or aios_gps._gpsd_running()):
                 gps_read_once()
         except Exception:
             pass
         STOP.wait(6.0)
-
-def _gpsd_running():
-    try:
-        s = socket.create_connection(("127.0.0.1", 2947), timeout=0.3)
-        s.close(); return True
-    except Exception:
-        return False
 
 def load_waypoints():
     w = load_json("waypoints.json", {})
@@ -915,34 +843,14 @@ def load_waypoints():
 def save_waypoint(name, lat, lon):
     w = load_waypoints(); w[name] = [lat, lon]; save_json("waypoints.json", w)
 
-def haversine(a, b):
-    R = 6371000.0
-    la1, lo1 = math.radians(a[0]), math.radians(a[1])
-    la2, lo2 = math.radians(b[0]), math.radians(b[1])
-    h = math.sin((la2 - la1) / 2) ** 2 + math.cos(la1) * math.cos(la2) * math.sin((lo2 - lo1) / 2) ** 2
-    return 2 * R * math.asin(math.sqrt(h))
-
-def bearing(a, b):
-    la1, lo1 = math.radians(a[0]), math.radians(a[1])
-    la2, lo2 = math.radians(b[0]), math.radians(b[1])
-    dlo = lo2 - lo1
-    x = math.sin(dlo) * math.cos(la2)
-    y = math.cos(la1) * math.sin(la2) - math.sin(la1) * math.cos(la2) * math.cos(dlo)
-    return (math.degrees(math.atan2(x, y)) + 360) % 360
-
-def compass(deg):
-    dirs = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
-    return dirs[int((deg + 22.5) % 360 // 45)]
-
-def fmt_dist(m):
-    return f"{m/1000:.2f} km" if m >= 1000 else f"{m:.0f} m"
-
 def current_latlon():
     if "lat" in GPS_FIX:
         return (GPS_FIX["lat"], GPS_FIX["lon"])
     return None
 
 def gps_command(arg):
+    if not aios_gps:
+        out(f"{C.gry}  GPS module not found (reinstall to get it).{C.r}\r\n"); return
     sub, _, rest = arg.partition(" ")
     sub = sub.lower().strip(); rest = rest.strip()
     if sub == "set":
@@ -970,8 +878,8 @@ def gps_command(arg):
             line = f"    {n}  {C.gry}{la:.5f}, {lo:.5f}{C.r}"
             ll = current_latlon()
             if ll:
-                d = haversine(ll, (la, lo)); br = bearing(ll, (la, lo))
-                line += f"   {C.cyn}{fmt_dist(d)} {compass(br)} ({br:.0f}°){C.r}"
+                d = aios_gps.haversine(ll, (la, lo)); br = aios_gps.bearing(ll, (la, lo))
+                line += f"   {C.cyn}{aios_gps.fmt_dist(d)} {aios_gps.compass(br)} ({br:.0f}°){C.r}"
             out(line + "\r\n")
         return
     if sub in ("to", "nav", "goto") or (sub and sub in load_waypoints()):
@@ -982,8 +890,8 @@ def gps_command(arg):
         ll = current_latlon()
         if not ll:
             out(f"{C.gry}  no position yet. /gps set lat,lon or get a fix first.{C.r}\r\n"); return
-        la, lo = w[name]; d = haversine(ll, (la, lo)); br = bearing(ll, (la, lo))
-        out(f"{C.grn}  {name}: {fmt_dist(d)} away, head {compass(br)} ({br:.0f}°).{C.r}\r\n"); return
+        la, lo = w[name]; d = aios_gps.haversine(ll, (la, lo)); br = aios_gps.bearing(ll, (la, lo))
+        out(f"{C.grn}  {name}: {aios_gps.fmt_dist(d)} away, head {aios_gps.compass(br)} ({br:.0f}°).{C.r}\r\n"); return
     if sub == "clear":
         GPS_FIX.clear()
         try: os.remove(_p("lastfix.json"))
@@ -1001,7 +909,7 @@ def gps_command(arg):
         out(f"{C.grn}  {fx['lat']:.5f}, {fx['lon']:.5f}{C.r}  {C.gry}{' · '.join(extra)}"
             f"{' · ' if extra else ''}via {src}{C.r}\r\n")
         out(f"  {C.gry}save it: /gps save <name>   ·   distance to one: /gps to <name>{C.r}\r\n")
-    elif gps_has_device() or _gpsd_running():
+    elif aios_gps and (aios_gps.gps_has_device() or aios_gps._gpsd_running()):
         out(f"{C.yel}  GPS receiver found but no fix yet — needs a clear view of the sky.{C.r}\r\n")
     else:
         out(f"{C.yel}  No GPS receiver detected.{C.r} {C.gry}GPS needs hardware (a USB GPS dongle or a\r\n"
@@ -1318,14 +1226,24 @@ def do_update():
     rv = m.group(1) if m else "?"
     if rv == VERSION:
         out(f"{C.grn}  already up to date (v{VERSION}).{C.r}\r\n"); return
-    dest = os.path.join(home_dir(), ".local", "bin", "aios")
+    bindir = os.path.join(home_dir(), ".local", "bin")
+    dest = os.path.join(bindir, "aios")
     try:
-        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        os.makedirs(bindir, exist_ok=True)
         with open(dest, "w") as f:
             f.write(remote)
         os.chmod(dest, 0o755)
-        out(f"{C.grn}  downloaded v{rv} to {dest}.{C.r}\r\n")
-        out(f"{C.gry}  run  sudo cp {dest} /usr/local/bin/aios  (or re-run the installer), then restart AIOS.{C.r}\r\n")
+        got = ["aios"]
+        for mod in ("aios_fun.py", "aios_gps.py"):
+            try:
+                mreq = urllib.request.Request(REPO_BASE + "/" + mod, headers={"User-Agent": "AIOS-update"})
+                with urllib.request.urlopen(mreq, timeout=15) as mr:
+                    open(os.path.join(bindir, mod), "w").write(mr.read().decode("utf-8", "ignore"))
+                got.append(mod)
+            except Exception:
+                out(f"{C.yel}  (couldn't fetch {mod} — games/gps may be missing){C.r}\r\n")
+        out(f"{C.grn}  downloaded v{rv} to {bindir} ({', '.join(got)}).{C.r}\r\n")
+        out(f"{C.gry}  now run  sudo ~/aios/install.sh  (or: sudo cp {bindir}/aios* /usr/local/bin/), then restart AIOS.{C.r}\r\n")
     except Exception as e:
         out(f"{C.red}  couldn't write update: {e}{C.r}\r\n")
 
@@ -1425,6 +1343,9 @@ HELP = (f"{C.b}  Commands{C.r}\r\n"
         f"    {C.cyn}/calc{C.r} 2*21     {C.cyn}/convert{C.r} 10 km to miles   {C.cyn}/timer{C.r} 5m\r\n"
         f"    {C.cyn}/note{C.r} text     {C.cyn}/notes{C.r}   {C.cyn}/find{C.r} report.pdf   {C.cyn}/offline{C.r} (saved pages)\r\n"
         f"    {C.cyn}/gps{C.r}           satellite position + waypoints (works with no internet)\r\n"
+        f"    {C.b}  fun{C.r}\r\n"
+        f"    {C.cyn}/games{C.r}         Snake · 2048 · Tic-Tac-Toe · Hangman   {C.cyn}/watch{C.r} animations\r\n"
+        f"    {C.cyn}/joke{C.r}  {C.cyn}/dice{C.r}  {C.cyn}/flip{C.r}  {C.cyn}/8ball{C.r}  {C.cyn}/fortune{C.r}\r\n"
         f"    {C.b}  system{C.r}\r\n"
         f"    {C.cyn}/theme{C.r} matrix  {C.cyn}/log{C.r}   {C.cyn}/update{C.r}   {C.cyn}/model{C.r} /models /clear /help /exit\r\n")
 
@@ -1503,6 +1424,21 @@ def handle_local(line):
         out(f"{C.gry}  {NAME} v{VERSION}{C.r}\r\n"); return True
     if cmd == "/gps":
         gps_command(arg); return True
+    if low in ("/games", "/play", "/arcade"):
+        run_fun("games"); return True
+    if low in ("/watch", "/shows", "/video", "/videos"):
+        run_fun("shows"); return True
+    if aios_fun:
+        if low == "/joke":
+            out(f"  {aios_fun.joke()}\r\n"); return True
+        if cmd == "/dice" or low == "/roll":
+            out(f"  {aios_fun.dice(arg or 6)}\r\n"); return True
+        if low in ("/flip", "/coin"):
+            out(f"  {aios_fun.flip()}\r\n"); return True
+        if low in ("/8ball", "/8", "/eightball"):
+            out(f"  {aios_fun.eightball()}\r\n"); return True
+        if low == "/fortune":
+            out(f"  {C.gry}{aios_fun.fortune()}{C.r}\r\n"); return True
     return False
 
 def main():
