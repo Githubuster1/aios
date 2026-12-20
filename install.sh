@@ -24,6 +24,13 @@ if [ -z "$SRC" ]; then
   echo "ERROR: can't find the 'aios' script next to this installer." >&2
   exit 1
 fi
+FUNSRC=""; GPSSRC=""
+for cand in "$(dirname "$SRC")/aios_fun.py" "$HERE/aios_fun.py" "$HERE/src/aios_fun.py"; do
+  [ -f "$cand" ] && FUNSRC="$cand" && break
+done
+for cand in "$(dirname "$SRC")/aios_gps.py" "$HERE/aios_gps.py" "$HERE/src/aios_gps.py"; do
+  [ -f "$cand" ] && GPSSRC="$cand" && break
+done
 
 echo "==> Installing AIOS for user '$TARGET_USER' (home: $HOME_DIR)"
 
@@ -31,6 +38,14 @@ echo "==> Installing AIOS for user '$TARGET_USER' (home: $HOME_DIR)"
 install -m755 "$SRC" /usr/local/bin/aios
 install -d -o "$TARGET_USER" -g "$TARGET_USER" "$HOME_DIR/.local/bin"
 install -m755 -o "$TARGET_USER" -g "$TARGET_USER" "$SRC" "$HOME_DIR/.local/bin/aios"
+if [ -n "$FUNSRC" ]; then
+  install -m644 "$FUNSRC" /usr/local/bin/aios_fun.py
+  install -m644 -o "$TARGET_USER" -g "$TARGET_USER" "$FUNSRC" "$HOME_DIR/.local/bin/aios_fun.py"
+fi
+if [ -n "$GPSSRC" ]; then
+  install -m644 "$GPSSRC" /usr/local/bin/aios_gps.py
+  install -m644 -o "$TARGET_USER" -g "$TARGET_USER" "$GPSSRC" "$HOME_DIR/.local/bin/aios_gps.py"
+fi
 
 # 2) Ollama — install if missing, then make it start on the AIOS (multi-user) boot
 if ! command -v ollama >/dev/null 2>&1; then
