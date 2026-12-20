@@ -96,8 +96,19 @@ if command -v apt-get >/dev/null 2>&1; then
       echo "   (apt couldn't get everything — AIOS5 still installs; see notes at the end)"
   fi
 fi
-install -d /etc/X11
+install -d /etc/X11 /etc/X11/xorg.conf.d
 printf 'allowed_users=anybody\nneeds_root_rights=yes\n' > /etc/X11/Xwrapper.config
+# Force the KMS modesetting driver so Xorg doesn't fall back to vesa ("no screens found").
+cat > /etc/X11/xorg.conf.d/20-aios-modesetting.conf <<'EOF'
+Section "Device"
+    Identifier "AIOS GPU"
+    Driver "modesetting"
+EndSection
+EOF
+# A bare startx needs direct device access — add the user to the seat/device groups.
+for grp in video render input tty seat; do
+  getent group "$grp" >/dev/null 2>&1 && usermod -aG "$grp" "$TARGET_USER" 2>/dev/null || true
+done
 
 # 6) yt-dlp for offline video downloads (standalone binary — no pip needed)
 if ! command -v yt-dlp >/dev/null 2>&1; then
