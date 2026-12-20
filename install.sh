@@ -48,16 +48,42 @@ exec python3 /usr/local/bin/aios_gui.py "\$@"
 EOF
 chmod 755 /usr/local/bin/aios-gui
 
+# boot wrapper: NEVER leave a blank screen — fall back to a text shell
+# if Tkinter/X is missing or the GUI exits.
+cat > /usr/local/bin/aios-boot <<'EOF'
+#!/bin/bash
+if ! python3 -c "import tkinter" 2>/dev/null; then
+  echo; echo "  AIOS GUI can't start: Python Tkinter isn't installed."
+  echo "  Fix:   sudo apt-get install -y python3-tk"
+  echo "  Then:  aios-gui   (or reboot back into AIOS)"
+  echo "  Dropping to a normal shell…"; echo
+  exec bash -l
+fi
+startx /usr/local/bin/aios-gui -- :0 vt1 -keeptty
+echo; echo "  AIOS GUI closed. Type 'aios-gui' to relaunch, 'aios' for the text shell, or 'sudo reboot'."
+exec bash -l
+EOF
+chmod 755 /usr/local/bin/aios-boot
+
 # 2) dependencies: Python Tk + a minimal X (and a tiny WM for proper fullscreen)
+TK_OK=0
 if command -v apt-get >/dev/null 2>&1; then
   echo "==> Installing GUI dependencies (python3-tk, X, matchbox)…"
-  apt-get update -qq || true
-  DEBIAN_FRONTEND=noninteractive apt-get install -y -q \
-    python3-tk xserver-xorg xinit x11-xserver-utils matchbox-window-manager \
-    >/dev/null 2>&1 || echo "   (some packages may be missing — install python3-tk + xinit manually if the GUI won't start)"
+  # repair a half-broken apt/dpkg first — the usual reason a dep silently fails
+  dpkg --configure -a 2>/dev/null || true
+  apt-get install -f -y 2>/dev/null || true
+  apt-get update -qq 2>/dev/null || true
+  DEBIAN_FRONTEND=noninteractive apt-get install -y \
+    python3-tk xserver-xorg xinit x11-xserver-utils matchbox-window-manager 2>&1 | tail -n 4 || true
+  if ! python3 -c "import tkinter" 2>/dev/null; then
+    echo "   …Tkinter still missing, repairing apt and retrying the essential package…"
+    apt-get install -f -y 2>/dev/null || true
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-tk 2>&1 | tail -n 4 || true
+  fi
 else
   echo "   (no apt — make sure python3-tk, xinit and an X server are installed)"
 fi
+python3 -c "import tkinter" 2>/dev/null && TK_OK=1
 # allow the user to start X from the service
 install -d /etc/X11
 cat > /etc/X11/Xwrapper.config <<EOF
@@ -99,10 +125,13 @@ PAMName=login
 Environment=HOME=$HOME_DIR
 Environment=AIOS_MODEL=$MODEL
 Environment=XAUTHORITY=$HOME_DIR/.Xauthority
+StandardInput=tty
+StandardOutput=tty
+StandardError=tty
 TTYPath=/dev/tty1
 TTYReset=yes
 TTYVHangup=yes
-ExecStart=/usr/bin/startx /usr/local/bin/aios-gui -- :0 vt1 -keeptty
+ExecStart=/usr/local/bin/aios-boot
 Restart=no
 
 [Install]
@@ -146,8 +175,18 @@ if command -v ollama >/dev/null 2>&1; then
 fi
 
 echo
-echo "  ✅ AIOS (GUI) is installed."
-echo "     Reboot and pick  'AIOS — boot the AI OS'  at the GRUB menu."
-echo "     Your normal desktop still boots by default; AIOS is the extra entry."
+if [ "$TK_OK" = 1 ]; then
+  echo "  ✅ AIOS (GUI) is installed — Tkinter is present, the GUI will start."
+  echo "     Try it now without rebooting:   aios-gui"
+  echo "     Or reboot and pick  'AIOS — boot the AI OS'  at the GRUB menu."
+else
+  echo "  ⚠  AIOS is installed, but Python Tkinter did NOT install (apt looks broken — see the"
+  echo "     messages above). The AIOS boot entry is SAFE: it will drop to a text login, not a"
+  echo "     blank screen. To get the GUI, fix apt then install Tkinter, e.g.:"
+  echo "        sudo dpkg --remove --force-remove-reinstreq steam-launcher"
+  echo "        sudo apt-get install -f -y && sudo apt-get install -y python3-tk"
+  echo "     Then run:  aios-gui"
+fi
+echo "     Your normal desktop still boots by default; AIOS is the extra GRUB entry."
 echo "     Prefer the old text shell? Run  aios  in a terminal anytime."
 echo
